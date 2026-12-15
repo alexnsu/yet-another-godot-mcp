@@ -1,0 +1,118 @@
+[gd_scene format=3 uid="uid://bpumwm3f0gm16"]
+
+[ext_resource type="Script" path="res://scripts/game.gd" id="1_uwrxv"]
+[ext_resource type="Script" path="res://scripts/player.gd" id="2_yqjtg"]
+[ext_resource type="Script" path="res://scripts/coin.gd" id="3_lnu2h"]
+
+[sub_resource type="RectangleShape2D" id="RectangleShape2D_uwrxv"]
+size = Vector2(1152, 80)
+
+[sub_resource type="RectangleShape2D" id="RectangleShape2D_yqjtg"]
+size = Vector2(40, 648)
+
+[sub_resource type="RectangleShape2D" id="RectangleShape2D_lnu2h"]
+size = Vector2(40, 648)
+
+[sub_resource type="RectangleShape2D" id="RectangleShape2D_lbhrr"]
+size = Vector2(40, 56)
+
+[sub_resource type="RectangleShape2D" id="RectangleShape2D_iywne"]
+size = Vector2(38, 38)
+
+[sub_resource type="RectangleShape2D" id="RectangleShape2D_p57ef"]
+size = Vector2(44, 44)
+
+[node name="Main" type="Node2D" unique_id=421818753]
+script = ExtResource("1_uwrxv")
+
+[node name="Background" type="ColorRect" parent="." unique_id=1326098022]
+offset_right = 1152.0
+offset_bottom = 648.0
+color = Color(0.11764706, 0.14117648, 0.2, 1)
+
+[node name="Ground" type="StaticBody2D" parent="." unique_id=1755373516]
+position = Vector2(576, 560)
+
+[node name="GroundVisual" type="ColorRect" parent="Ground" unique_id=1119808369]
+offset_left = -576.0
+offset_top = -40.0
+offset_right = 576.0
+offset_bottom = 40.0
+color = Color(0.1764706, 0.41568628, 0.30980393, 1)
+
+[node name="GroundShape" type="CollisionShape2D" parent="Ground" unique_id=2108889397]
+shape = SubResource("RectangleShape2D_uwrxv")
+
+[node name="LeftWall" type="StaticBody2D" parent="." unique_id=603276466]
+position = Vector2(-20, 324)
+
+[node name="Shape" type="CollisionShape2D" parent="LeftWall" unique_id=770148740]
+shape = SubResource("RectangleShape2D_yqjtg")
+
+[node name="RightWall" type="StaticBody2D" parent="." unique_id=470834009]
+position = Vector2(1172, 324)
+
+[node name="Shape" type="CollisionShape2D" parent="RightWall" unique_id=890461141]
+shape = SubResource("RectangleShape2D_lnu2h")
+
+[node name="Player" type="CharacterBody2D" parent="." unique_id=855693992]
+position = Vector2(160, 480)
+script = ExtResource("2_yqjtg")
+
+[node name="Visual" type="ColorRect" parent="Player" unique_id=910734961]
+offset_left = -20.0
+offset_top = -28.0
+offset_right = 20.0
+offset_bottom = 28.0
+color = Color(0.21960784, 0.7411765, 0.972549, 1)
+
+[node name="Collision" type="CollisionShape2D" parent="Player" unique_id=14571048]
+shape = SubResource("RectangleShape2D_lbhrr")
+
+[node name="Coin1" type="Area2D" parent="." unique_id=1559936216]
+position = Vector2(380, 490)
+script = ExtResource("3_lnu2h")
+
+[node name="Visual" type="ColorRect" parent="Coin1" unique_id=749779236]
+offset_left = -16.0
+offset_top = -16.0
+offset_right = 16.0
+offset_bottom = 16.0
+color = Color(0.98039216, 0.8, 0.08235294, 1)
+
+[node name="Collision" type="CollisionShape2D" parent="Coin1" unique_id=1874659918]
+shape = SubResource("RectangleShape2D_iywne")
+
+[node name="Coin2" type="Area2D" parent="." unique_id=1815275707]
+position = Vector2(600, 410)
+script = ExtResource("3_lnu2h")
+
+[node name="Visual" type="ColorRect" parent="Coin2" unique_id=113757076]
+offset_left = -16.0
+offset_top = -16.0
+offset_right = 16.0
+offset_bottom = 16.0
+color = Color(0.98039216, 0.8, 0.08235294, 1)
+
+[node name="Collision" type="CollisionShape2D" parent="Coin2" unique_id=872174250]
+shape = SubResource("RectangleShape2D_p57ef")
+
+[node name="UI" type="CanvasLayer" parent="." unique_id=370857617]
+
+[node name="ScoreLabel" type="Label" parent="UI" unique_id=1386166861]
+offset_left = 24.0
+offset_top = 20.0
+offset_right = 24.0
+offset_bottom = 20.0
+theme_override_font_sizes/font_size = 28
+text = "Press Start to Play | Score: 0 / 2"
+
+[node name="StartButton" type="Button" parent="UI" unique_id=693352079]
+offset_left = 466.0
+offset_top = 240.0
+offset_right = 686.0
+offset_bottom = 304.0
+theme_override_font_sizes/font_size = 26
+text = "Start Game"
+
+[connection signal="pressed" from="UI/StartButton" to="." method="_on_start_button_pressed"]

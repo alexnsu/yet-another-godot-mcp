@@ -1,0 +1,36 @@
+# Rust build artifacts & compiled binaries
+# (Cargo.lock is intentionally tracked since this is a binary crate)
+/target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Godot 4 generated caches & local editor state
+**/.godot/
+*.translation
+export_presets.cfg
+.mono/
+data_*/
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# Local environment / secrets
+.env
+.env.local
+
+# Editor & IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
