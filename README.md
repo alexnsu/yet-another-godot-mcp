@@ -75,7 +75,7 @@ The server speaks MCP over `stdio` (`stdin`/`stdout`) and logs only to `stderr`:
 │   ├── server/
 │   │   ├── mod.rs           # rmcp ServerHandler wiring and server metadata
 │   │   ├── params.rs        # Strongly-typed tool parameter structs (schemars)
-│   │   └── tools.rs         # All 33 MCP tool handlers
+│   │   └── tools.rs         # All 34 MCP tool handlers
 │   └── godot/
 │       ├── discovery.rs     # Multi-platform + Windows Steam library Godot discovery
 │       ├── project.rs       # Direct Rust project.godot parsing & asset inventory
@@ -135,7 +135,7 @@ godot-mcp (single Rust binary, rmcp 3.11)
 
 ---
 
-## Available Tools (33)
+## Available Tools (34)
 
 ### Environment & Project Configuration
 | Tool | Description |
@@ -182,6 +182,7 @@ godot-mcp (single Rust binary, rmcp 3.11)
 | Tool | Description |
 | :--- | :--- |
 | `capture_scene_screenshot` | Render a scene for a few frames via `--write-movie` and return an inline PNG image (`ContentBlock::image`). |
+| `record_scene_movie` | Record a scene for a specified duration or frame count via `--write-movie` to `.ogv` (compact), `.avi`, or `.png` sequence with custom resolution, FPS, quality, and audio muting/minimization. |
 | `install_editor_bridge` | Install the embedded `addons/godot_mcp_bridge` EditorPlugin and `GodotMcpRuntime` autoload into a project. |
 | `editor_bridge` | Talk to a running Godot Editor over `127.0.0.1:6505` (`ping`, `get_editor_state`, `reload_filesystem`, `open_scene`, `play_*`, `stop_playing`, `capture_editor_screenshot`). |
 | `runtime_playtest_state` | Inspect a running game over `127.0.0.1:6506` (`ping`, scoped `tree`, single/batch `node`, or `find`). |

@@ -19,7 +19,9 @@ use crate::{
     godot::{
         bridge::{install_editor_bridge, send_bridge_command, send_runtime_command},
         operations::OperationsRunner,
-        process::{ProcessManager, RunProjectOptions, ScreenshotOptions},
+        process::{
+            MovieFormat, MovieRecordOptions, ProcessManager, RunProjectOptions, ScreenshotOptions,
+        },
         project::{get_project_info, list_projects},
     },
     server::{GodotMcpServer, params::*},
@@ -1101,6 +1103,115 @@ impl GodotMcpServer {
     }
 
     #[tool(
+        description = "Record a Godot project or specific scene to a video file (.ogv, .avi) or PNG sequence (.png) using Godot's --write-movie Movie Maker mode for a specified duration or frame count. Supports custom resolution, FPS, quality, and audio muting/minimization, returning compact JSON metadata (never raw video bytes) to preserve agent context."
+    )]
+    async fn record_scene_movie(
+        &self,
+        Parameters(p): Parameters<RecordMovieParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let project_dir = match validate_project_dir(&p.project_path) {
+            Ok(d) => d,
+            Err(e) => return tool_err(e.to_string(), &[]),
+        };
+        let output_path = match validate_output_file_path(&p.output_path) {
+            Ok(path) => path,
+            Err(e) => return tool_err(e.to_string(), &[]),
+        };
+        let format = match MovieFormat::from_output_path(&output_path) {
+            Ok(f) => f,
+            Err(e) => return tool_err(e, &[]),
+        };
+        let scene = match p.scene {
+            Some(s) => match to_res_path(&s) {
+                Ok(r) => Some(r),
+                Err(e) => return tool_err(e.to_string(), &[]),
+            },
+            None => None,
+        };
+
+        if p.width.is_some() != p.height.is_some() {
+            return tool_err(
+                "Both `width` and `height` must be specified together to override movie resolution.",
+                &["Provide both width and height (e.g. width=640, height=360), or omit both to use the project's default resolution."],
+            );
+        }
+
+        let fps = p.fps.unwrap_or(15).clamp(1, 120);
+        let (frames, est_duration_secs) = match p.frames {
+            Some(f) => {
+                if f == 0 {
+                    return tool_err("`frames` must be greater than 0.", &[]);
+                }
+                (f, (f as f64) / (fps as f64))
+            }
+            None => {
+                let dur = p.duration_secs.unwrap_or(3.0);
+                if !dur.is_finite() || dur <= 0.0 {
+                    return tool_err("`duration_secs` must be a positive finite number.", &[]);
+                }
+                let calc = (dur * (fps as f64)).ceil().max(1.0);
+                if calc > 36_000.0 {
+                    return tool_err(
+                        format!(
+                            "Requested recording ({dur:.2}s @ {fps} FPS = {calc:.0} frames) exceeds the maximum of 36,000 frames."
+                        ),
+                        &["Lower duration_secs or fps."],
+                    );
+                }
+                (calc as u32, dur)
+            }
+        };
+
+        if let Some(q) = p.video_quality
+            && (!q.is_finite() || !(0.0..=1.0).contains(&q))
+        {
+            return tool_err("`video_quality` must be between 0.0 and 1.0.", &[]);
+        }
+
+        let godot = match self.ensure_godot().await {
+            Ok(g) => g,
+            Err(e) => return tool_err(e, &[]),
+        };
+
+        let default_timeout = self
+            .config
+            .operation_timeout_secs
+            .max((est_duration_secs.ceil() as u64).saturating_mul(3).saturating_add(30));
+
+        let opts = MovieRecordOptions {
+            output_path,
+            format,
+            scene,
+            frames,
+            fps,
+            width: p.width,
+            height: p.height,
+            disable_audio: p.disable_audio.unwrap_or(true),
+            video_quality: p.video_quality,
+            disable_vsync: p.disable_vsync.unwrap_or(true),
+            debug_collisions: p.debug_collisions.unwrap_or(false),
+            debug_navigation: p.debug_navigation.unwrap_or(false),
+            timeout_secs: p.timeout_secs.unwrap_or(default_timeout),
+        };
+
+        match self
+            .processes
+            .record_scene_movie(&godot.executable, &project_dir, opts)
+            .await
+        {
+            Ok(res) => ok_json(&res),
+            Err(e) => tool_err(
+                e,
+                &[
+                    "Ensure the scene or project main_scene starts without blocking errors",
+                    "Verify a GPU/display driver is available (Movie Maker mode cannot use --headless)",
+                    "Use '.ogv' (recommended, compact), '.avi', or '.png' as the output_path extension",
+                ],
+            ),
+        }
+    }
+
+    #[tool(
         description = "Install the optional `godot_mcp_bridge` EditorPlugin and `GodotMcpRuntime` playtest autoload into a project's `addons/godot_mcp_bridge/` folder and optionally enable them in project.godot."
     )]
     async fn install_editor_bridge(
@@ -1936,7 +2047,7 @@ Godot Engine MCP Server (Rust). Recommended workflow for game development:\n\
 2. Author or modify scenes safely with `create_scene`, `inspect_scene`, `add_node`, `update_node`, `delete_node`, `instantiate_scene`, `connect_signal`, and `load_sprite` (avoid hand-editing complex `.tscn` headers).\n\
 3. After writing `.gd` scripts, run `validate_script` (which runs inside the project's autoload context) to catch GDScript parse, compile, and type errors before launching.\n\
 4. After adding new textures/audio/3D assets, run `import_resources` so Godot builds `.import` metadata.\n\
-5. For static visual checks use `capture_scene_screenshot`. For autonomous playtesting, call `run_project` (which injects `GodotMcpRuntime` automatically with zero project changes), inspect state (`runtime_playtest_state` supporting scoped `tree`, `find`, and batch `node_paths`), drive inputs (`runtime_playtest_input` supporting Control/Node2D `node_path`, `canvas_coords`, `world_coords`, `ScrollContainer` auto-scroll, and occlusion reporting), mutate state or pause/step frames (`runtime_playtest_mutate`), run multi-step deterministic flows (`runtime_playtest_sequence`), capture screenshots (`runtime_playtest_screenshot`), inspect logs (`get_debug_output`), and close with `stop_project`.\n\
+5. For static visual checks use `capture_scene_screenshot`, or `record_scene_movie` to save a short `.ogv`/`.avi`/`.png` recording via `--write-movie` with custom duration, FPS, resolution, and muted audio. For autonomous playtesting, call `run_project` (which injects `GodotMcpRuntime` automatically with zero project changes), inspect state (`runtime_playtest_state` supporting scoped `tree`, `find`, and batch `node_paths`), drive inputs (`runtime_playtest_input` supporting Control/Node2D `node_path`, `canvas_coords`, `world_coords`, `ScrollContainer` auto-scroll, and occlusion reporting), mutate state or pause/step frames (`runtime_playtest_mutate`), run multi-step deterministic flows (`runtime_playtest_sequence`), capture screenshots (`runtime_playtest_screenshot`), inspect logs (`get_debug_output`), and close with `stop_project`.\n\
 6. Calling `launch_editor` automatically installs and enables `godot_mcp_bridge` by default (pass `auto_install_bridge: false` to opt out), enabling `editor_bridge` to rescan files, open scene tabs, play/stop in-editor, or screenshot the 2D/3D editor viewports.";
 
 #[tool_handler(router = self.tool_router)]

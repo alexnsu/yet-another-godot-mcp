@@ -72,7 +72,7 @@ fn write_minimal_project(dir: &Path, name: &str) {
 }
 
 #[tokio::test]
-async fn mcp_protocol_lists_all_33_tools_and_detects_godot() {
+async fn mcp_protocol_lists_all_34_tools_and_detects_godot() {
     let (client, shutdown, server_task) = spawn_in_memory_mcp(ServerConfig::default()).await;
 
     let peer_info = client
@@ -118,6 +118,7 @@ async fn mcp_protocol_lists_all_33_tools_and_detects_godot() {
         "update_project_uids",
         "get_class_docs",
         "capture_scene_screenshot",
+        "record_scene_movie",
         "install_editor_bridge",
         "editor_bridge",
         "runtime_playtest_state",
@@ -129,7 +130,7 @@ async fn mcp_protocol_lists_all_33_tools_and_detects_godot() {
     assert_eq!(
         tools.len(),
         expected.len(),
-        "Expected 33 MCP tools, found {}: {:?}",
+        "Expected 34 MCP tools, found {}: {:?}",
         tools.len(),
         names
     );
@@ -2817,6 +2818,160 @@ async fn runtime_playtest_mutate_variant_coercion_pause_step_and_sequence() {
             .unwrap(),
     );
     assert_eq!(stop_json["sessions"][0]["diagnostics"], json!([]));
+
+    client.cancel().await.unwrap();
+    shutdown.shutdown().await;
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn record_scene_movie_e2e_ogv_png_and_override_cfg_cleanup() {
+    let temp = TempDir::new().unwrap();
+    let proj_dir = temp.path().join("movie_proj");
+    std::fs::create_dir_all(proj_dir.join("scenes")).unwrap();
+    write_minimal_project(&proj_dir, "MovieTest");
+
+    // Pre-existing override.cfg to verify exact preservation after recording.
+    let existing_override = "[application]\nconfig/description=\"keep-me\"\n";
+    let override_path = proj_dir.join("override.cfg");
+    std::fs::write(&override_path, existing_override).unwrap();
+
+    let (client, shutdown, server_task) = spawn_in_memory_mcp(ServerConfig::default()).await;
+
+    // Create a minimal scene and set it as main_scene.
+    parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("create_scene").with_arguments(call_args(json!({
+                    "project_path": proj_dir.display().to_string(),
+                    "scene_path": "scenes/main.tscn",
+                    "root_node_type": "Node2D",
+                    "root_node_name": "Main"
+                }))),
+            )
+            .await
+            .unwrap(),
+    );
+
+    // 1. Reject unsupported extension (.mp4).
+    let bad_ext_res = client
+        .call_tool(
+            CallToolRequestParams::new("record_scene_movie").with_arguments(call_args(json!({
+                "project_path": proj_dir.display().to_string(),
+                "scene": "scenes/main.tscn",
+                "output_path": temp.path().join("bad.mp4").display().to_string(),
+                "duration_secs": 1.0
+            }))),
+        )
+        .await
+        .unwrap();
+    assert!(bad_ext_res.is_error.unwrap_or(false));
+    assert!(first_text(&bad_ext_res).contains("Unsupported movie file extension"));
+
+    // 2. Reject partial resolution (width without height).
+    let partial_res = client
+        .call_tool(
+            CallToolRequestParams::new("record_scene_movie").with_arguments(call_args(json!({
+                "project_path": proj_dir.display().to_string(),
+                "scene": "scenes/main.tscn",
+                "output_path": temp.path().join("clip.ogv").display().to_string(),
+                "width": 480
+            }))),
+        )
+        .await
+        .unwrap();
+    assert!(partial_res.is_error.unwrap_or(false));
+    assert!(first_text(&partial_res).contains("Both `width` and `height`"));
+
+    // 3. Record a compact .ogv movie with custom resolution and muted audio.
+    let ogv_path = temp.path().join("out").join("clip.ogv");
+    let ogv_res = client
+        .call_tool(
+            CallToolRequestParams::new("record_scene_movie").with_arguments(call_args(json!({
+                "project_path": proj_dir.display().to_string(),
+                "scene": "scenes/main.tscn",
+                "output_path": ogv_path.display().to_string(),
+                "duration_secs": 1.0,
+                "fps": 10,
+                "width": 480,
+                "height": 270,
+                "disable_audio": true,
+                "video_quality": 0.5
+            }))),
+        )
+        .await
+        .unwrap();
+    let ogv_json = parse_tool_json(&ogv_res);
+    assert_eq!(ogv_json["recorded"], json!(true), "{ogv_json}");
+    assert_eq!(ogv_json["format"], json!("ogv"));
+    assert_eq!(ogv_json["recorded_width"], json!(480), "{ogv_json}");
+    assert_eq!(ogv_json["recorded_height"], json!(270), "{ogv_json}");
+    assert_eq!(ogv_json["frames_rendered"], json!(10), "{ogv_json}");
+    assert_eq!(ogv_json["audio_disabled"], json!(true));
+    assert!(ogv_json["file_size_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(ogv_path.is_file());
+    // Ensure no inline image/video binary blocks were returned.
+    assert_eq!(ogv_res.content.len(), 1);
+    // Ensure pre-existing override.cfg was restored byte-for-byte.
+    assert_eq!(
+        std::fs::read_to_string(&override_path).unwrap(),
+        existing_override
+    );
+
+    // 4. Record a .png sequence with disable_audio=true and verify sidecar .wav is removed.
+    let png_dir = temp.path().join("png_seq");
+    let png_base = png_dir.join("shot.png");
+    let png_res = client
+        .call_tool(
+            CallToolRequestParams::new("record_scene_movie").with_arguments(call_args(json!({
+                "project_path": proj_dir.display().to_string(),
+                "scene": "scenes/main.tscn",
+                "output_path": png_base.display().to_string(),
+                "frames": 3,
+                "fps": 15,
+                "width": 320,
+                "height": 180,
+                "disable_audio": true
+            }))),
+        )
+        .await
+        .unwrap();
+    let png_json = parse_tool_json(&png_res);
+    assert_eq!(png_json["recorded"], json!(true), "{png_json}");
+    assert_eq!(png_json["format"], json!("png_sequence"));
+    assert_eq!(png_json["recorded_width"], json!(320), "{png_json}");
+    assert_eq!(png_json["recorded_height"], json!(180), "{png_json}");
+    assert_eq!(png_json["frame_files_count"], json!(3), "{png_json}");
+    assert!(!png_dir.join("shot.wav").exists(), "Sidecar .wav should be removed when disable_audio=true");
+
+    // 5. Remove override.cfg and verify a recording without pre-existing override.cfg cleans up after itself.
+    std::fs::remove_file(&override_path).unwrap();
+    let avi_path = temp.path().join("out").join("clip.avi");
+    let avi_res = client
+        .call_tool(
+            CallToolRequestParams::new("record_scene_movie").with_arguments(call_args(json!({
+                "project_path": proj_dir.display().to_string(),
+                "scene": "scenes/main.tscn",
+                "output_path": avi_path.display().to_string(),
+                "frames": 2,
+                "fps": 10,
+                "width": 320,
+                "height": 180,
+                "disable_audio": true
+            }))),
+        )
+        .await
+        .unwrap();
+    let avi_json = parse_tool_json(&avi_res);
+    assert_eq!(avi_json["recorded"], json!(true), "{avi_json}");
+    assert_eq!(avi_json["format"], json!("avi"));
+    assert_eq!(avi_json["recorded_width"], json!(320), "{avi_json}");
+    assert_eq!(avi_json["recorded_height"], json!(180), "{avi_json}");
+    assert!(avi_path.is_file());
+    assert!(
+        !override_path.exists(),
+        "Temporary override.cfg should be deleted when none existed before"
+    );
 
     client.cancel().await.unwrap();
     shutdown.shutdown().await;

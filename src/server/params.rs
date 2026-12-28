@@ -441,6 +441,52 @@ pub struct CaptureScreenshotParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RecordMovieParams {
+    /// Path to the Godot project directory containing project.godot.
+    #[serde(alias = "projectPath")]
+    pub project_path: String,
+    /// Destination host filesystem path for the recorded movie. Extension selects Godot's MovieWriter: ".ogv" (compact Theora/Vorbis video, recommended for smallest size), ".avi" (MJPEG/PCM video), or ".png" (numbered PNG frame sequence).
+    #[serde(alias = "outputPath")]
+    pub output_path: String,
+    /// Optional project-relative scene path to record (defaults to project main_scene).
+    #[serde(default)]
+    pub scene: Option<String>,
+    /// Recording duration in seconds (default: 3.0). Ignored if `frames` is explicitly provided.
+    #[serde(default, alias = "durationSecs")]
+    pub duration_secs: Option<f64>,
+    /// Optional exact number of fixed frames to record (overrides `duration_secs` when set).
+    #[serde(default)]
+    pub frames: Option<u32>,
+    /// Fixed FPS for Movie Maker recording (--fixed-fps; default: 15, range 1..=120). Lower FPS saves file size and context tokens.
+    #[serde(default)]
+    pub fps: Option<u32>,
+    /// Optional output video width in pixels (must be paired with `height`; applied via temporary window_width_override in override.cfg + --resolution). Lower resolution (e.g. 640x360) saves file size and context tokens.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Optional output video height in pixels (must be paired with `width`; applied via temporary window_height_override in override.cfg + --resolution).
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// Mute/minimize audio during recording (default: true). Uses --audio-driver Dummy and --debug-mute-audio, sets ogv audio_quality=0.0, and deletes the sidecar .wav for .png sequences. Note: Godot's .ogv/.avi writers still embed a silent audio stream (.ogv compresses silence to near-zero overhead).
+    #[serde(default, alias = "disableAudio")]
+    pub disable_audio: Option<bool>,
+    /// Optional video encoding quality in 0.0..=1.0 (maps to editor/movie_writer/video_quality, default: Godot's 0.75).
+    #[serde(default, alias = "videoQuality")]
+    pub video_quality: Option<f32>,
+    /// Disable V-Sync (--disable-vsync) so frames render as fast as possible (default: true).
+    #[serde(default, alias = "disableVsync")]
+    pub disable_vsync: Option<bool>,
+    /// Render collision shapes overlay (--debug-collisions).
+    #[serde(default, alias = "debugCollisions")]
+    pub debug_collisions: Option<bool>,
+    /// Render navigation debug overlay (--debug-navigation).
+    #[serde(default, alias = "debugNavigation")]
+    pub debug_navigation: Option<bool>,
+    /// Optional execution timeout in seconds (defaults to at least server timeout or 3x duration_secs + 30s).
+    #[serde(default, alias = "timeoutSecs")]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct InstallEditorBridgeParams {
     /// Path to the Godot project directory containing project.godot.
     #[serde(alias = "projectPath")]
