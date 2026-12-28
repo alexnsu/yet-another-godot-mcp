@@ -216,6 +216,9 @@ pub struct RunProjectOptions {
     pub user_args: Vec<String>,
     pub inject_runtime_bridge: bool,
     pub runtime_port: u16,
+    pub profile_on_start: bool,
+    pub profile_duration_ms: Option<u32>,
+    pub profile_measure_gpu: bool,
 }
 
 /// Captured debug output for an active or exited project session.
@@ -622,6 +625,18 @@ impl ProcessManager {
                 );
         } else if let Some(scene) = &options.scene {
             cmd.arg("--scene").arg(scene);
+        }
+
+        if options.profile_on_start {
+            cmd.env("GODOT_MCP_PROFILE_ON_START", "1");
+            if let Some(dur_ms) = options.profile_duration_ms
+                && dur_ms > 0
+            {
+                cmd.env("GODOT_MCP_PROFILE_DURATION_MS", dur_ms.to_string());
+            }
+            if options.profile_measure_gpu {
+                cmd.env("GODOT_MCP_PROFILE_MEASURE_GPU", "1");
+            }
         }
 
         if !options.user_args.is_empty() {

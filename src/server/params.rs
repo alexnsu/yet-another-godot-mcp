@@ -111,6 +111,15 @@ pub struct RunProjectParams {
     /// Override TCP port for the live Runtime Playtest Bridge (default: server runtime_port, typically 6506).
     #[serde(default, alias = "runtimePort")]
     pub runtime_port: Option<u16>,
+    /// Start in-process performance profiling immediately on boot (from frame 0, before scene load) via GodotMcpRuntime. Collect the report with `runtime_playtest_profile(action="stop")`.
+    #[serde(default, alias = "profileOnStart")]
+    pub profile_on_start: Option<bool>,
+    /// Optional auto-stop capture window in milliseconds when `profile_on_start` is true (omit or 0 to keep profiling until `runtime_playtest_profile(action="stop")`).
+    #[serde(default, alias = "profileDurationMs")]
+    pub profile_duration_ms: Option<u32>,
+    /// Enable opt-in per-viewport CPU/GPU render timing during startup profiling when `profile_on_start` is true (default: false).
+    #[serde(default, alias = "profileMeasureGpu")]
+    pub profile_measure_gpu: Option<bool>,
     /// Optional user command-line arguments passed after `--`.
     #[serde(default, alias = "userArgs")]
     pub user_args: Vec<String>,
@@ -716,11 +725,54 @@ pub struct RuntimePlaytestMutateParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RuntimePlaytestSequenceParams {
-    /// Ordered list of playtest steps executed atomically inside GodotMcpRuntime with zero round-trip drift. Each step supports `type` ("action", "key", "click", "mouse_move", "drag", "scroll", "wait", "set_property", "call_method", "change_scene", "reload_scene", "pause", "resume", "step_frames", "set_time_scale", "ping", "tree", "node", "find", or "screenshot" — or grouped "input"/"mutate"/"state") plus that operation's parameters and optional `label`.
+    /// Ordered list of playtest steps executed atomically inside GodotMcpRuntime with zero round-trip drift. Each step supports `type` ("action", "key", "click", "mouse_move", "drag", "scroll", "wait", "set_property", "call_method", "change_scene", "reload_scene", "pause", "resume", "step_frames", "set_time_scale", "ping", "tree", "node", "find", "screenshot", or "profile" — or grouped "input"/"mutate"/"state") plus that operation's parameters and optional `label`.
     pub steps: Vec<serde_json::Map<String, Value>>,
     /// Stop executing remaining steps on the first step failure (default: true).
     #[serde(default, alias = "stopOnError")]
     pub stop_on_error: Option<bool>,
+    /// Override runtime bridge TCP host (default: 127.0.0.1).
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Override runtime bridge TCP port (default: 6506).
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RuntimePlaytestProfileParams {
+    /// Profiling action: "capture" (default: blocking capture for `duration_ms` or `frames`, returning the summary when done), "start" (begin async background capture so inputs/scene changes can run in parallel), "stop" (finish an active capture or collect an auto-stopped/startup capture report), or "status" (inspect current capture state without stopping).
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Capture window duration in milliseconds. Defaults to 5000 when `action` is "capture" and `frames` is omitted; defaults to 0 (open-ended until "stop") when `action` is "start". Ignored when `frames` > 0. Max: 300000 (5 minutes).
+    #[serde(default, alias = "durationMs")]
+    pub duration_ms: Option<u32>,
+    /// Optional exact number of rendered process frames to capture (overrides `duration_ms` when > 0; max: 36000).
+    #[serde(default)]
+    pub frames: Option<u32>,
+    /// Optional warmup duration in milliseconds to discard before recording samples (default: 0).
+    #[serde(default, alias = "warmupMs")]
+    pub warmup_ms: Option<u32>,
+    /// Optional number of initial process frames to discard before recording samples (default: 0).
+    #[serde(default, alias = "warmupFrames")]
+    pub warmup_frames: Option<u32>,
+    /// Opt-in per-viewport CPU/GPU render timing via `RenderingServer.viewport_set_measure_render_time` for the capture window only; always disabled afterward (default: false).
+    #[serde(default, alias = "measureGpu")]
+    pub measure_gpu: Option<bool>,
+    /// Frame time threshold in milliseconds above which a frame is flagged as a hitch/spike (default: 33.33ms, i.e. <30 FPS).
+    #[serde(default, alias = "spikeThresholdMs")]
+    pub spike_threshold_ms: Option<f64>,
+    /// Maximum number of worst frame spikes to include in `worst_frames` (default: 5, range: 1..=50).
+    #[serde(default, alias = "maxSpikes")]
+    pub max_spikes: Option<u32>,
+    /// Optional list of custom `Performance` monitor names to sample. When omitted, all registered numeric custom monitors are auto-discovered.
+    #[serde(default, alias = "customMonitors")]
+    pub custom_monitors: Option<Vec<String>>,
+    /// Include the raw per-frame `samples` array in the MCP tool response (default: false to keep context compact).
+    #[serde(default, alias = "includeSamples")]
+    pub include_samples: Option<bool>,
+    /// Optional host filesystem path to save the full JSON profile report (always includes raw per-frame samples on disk even when `include_samples` is false).
+    #[serde(default, alias = "saveToPath")]
+    pub save_to_path: Option<String>,
     /// Override runtime bridge TCP host (default: 127.0.0.1).
     #[serde(default)]
     pub host: Option<String>,

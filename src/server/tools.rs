@@ -88,6 +88,40 @@ async fn save_base64_png_if_requested(
     Ok(())
 }
 
+async fn save_json_report_if_requested(
+    data: &mut Value,
+    save_to_path: Option<&str>,
+    keep_samples_in_response: bool,
+) -> Result<(), String> {
+    let Some(dest_str) = save_to_path else {
+        return Ok(());
+    };
+    let dest = validate_output_file_path(dest_str).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(data)
+        .map_err(|e| format!("Failed to serialize performance profile JSON: {e}"))?;
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("Failed to create directory for profile report: {e}"))?;
+    }
+    tokio::fs::write(&dest, &bytes)
+        .await
+        .map_err(|e| format!("Failed to save profile report to {}: {e}", dest.display()))?;
+    if let Some(obj) = data.as_object_mut() {
+        if !keep_samples_in_response {
+            obj.remove("samples");
+        }
+        obj.insert(
+            "saved_to_path".to_string(),
+            Value::String(dest.display().to_string()),
+        );
+        obj.insert("saved_bytes".to_string(), json!(bytes.len()));
+    }
+    Ok(())
+}
+
 #[tool_router]
 impl GodotMcpServer {
     pub fn new(config: ServerConfig) -> Self {
@@ -371,6 +405,8 @@ impl GodotMcpServer {
             .enable_playtest_bridge
             .unwrap_or(self.config.auto_inject_runtime);
         let runtime_port = p.runtime_port.unwrap_or(self.config.runtime_port);
+        let profile_on_start = p.profile_on_start.unwrap_or(false);
+        let profile_measure_gpu = p.profile_measure_gpu.unwrap_or(false);
 
         let opts = RunProjectOptions {
             scene: scene.clone(),
@@ -380,6 +416,9 @@ impl GodotMcpServer {
             user_args: p.user_args,
             inject_runtime_bridge: enable_playtest_bridge,
             runtime_port,
+            profile_on_start,
+            profile_duration_ms: p.profile_duration_ms,
+            profile_measure_gpu,
         };
 
         match self
@@ -387,15 +426,25 @@ impl GodotMcpServer {
             .run_project(&godot.executable, &session_id, &project_dir, opts)
             .await
         {
-            Ok(pid) => ok_json(&json!({
-                "started": true,
-                "session_id": session_id,
-                "pid": pid,
-                "project_path": project_dir.display().to_string(),
-                "scene": scene,
-                "playtest_bridge_enabled": enable_playtest_bridge,
-                "runtime_port": if enable_playtest_bridge { Some(runtime_port) } else { None },
-            })),
+            Ok(pid) => {
+                let mut resp = json!({
+                    "started": true,
+                    "session_id": session_id,
+                    "pid": pid,
+                    "project_path": project_dir.display().to_string(),
+                    "scene": scene,
+                    "playtest_bridge_enabled": enable_playtest_bridge,
+                    "runtime_port": if enable_playtest_bridge { Some(runtime_port) } else { None },
+                });
+                if profile_on_start && let Some(obj) = resp.as_object_mut() {
+                    obj.insert("profile_on_start".to_string(), json!(true));
+                    if let Some(dur) = p.profile_duration_ms {
+                        obj.insert("profile_duration_ms".to_string(), json!(dur));
+                    }
+                    obj.insert("profile_measure_gpu".to_string(), json!(profile_measure_gpu));
+                }
+                ok_json(&resp)
+            }
             Err(e) => tool_err(e, &[]),
         }
     }
@@ -1392,7 +1441,7 @@ impl GodotMcpServer {
         }
 
         let mut compiled_steps = Vec::with_capacity(p.steps.len());
-        let mut save_paths: Vec<Option<String>> = Vec::with_capacity(p.steps.len());
+        let mut save_targets: Vec<StepSaveTarget> = Vec::with_capacity(p.steps.len());
         let mut total_duration_ms: u64 = 0;
         let mut total_frames: u64 = 0;
 
@@ -1403,7 +1452,7 @@ impl GodotMcpServer {
             };
             total_duration_ms += normalized.est_duration_ms;
             total_frames += normalized.est_frames;
-            save_paths.push(normalized.save_to_path);
+            save_targets.push(normalized.save_target);
 
             let mut step_obj = serde_json::Map::new();
             step_obj.insert(
@@ -1446,9 +1495,10 @@ impl GodotMcpServer {
                             .and_then(|v| v.as_str().map(ToString::to_string));
 
                         if let Some(b64) = maybe_b64 {
-                            let save_path = step_idx
-                                .and_then(|i| save_paths.get(i))
-                                .and_then(|opt| opt.as_deref());
+                            let save_path = step_idx.and_then(|i| match save_targets.get(i) {
+                                Some(StepSaveTarget::Png(p)) => Some(p.as_str()),
+                                _ => None,
+                            });
                             if let Some(step_data) = entry.get_mut("data") {
                                 if let Err(e) =
                                     save_base64_png_if_requested(step_data, &b64, save_path).await
@@ -1460,6 +1510,18 @@ impl GodotMcpServer {
                                 }
                             }
                             images.push(ContentBlock::image(b64, "image/png"));
+                        } else if let Some(StepSaveTarget::ProfileJson { path, keep_samples }) =
+                            step_idx.and_then(|i| save_targets.get(i))
+                            && entry.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
+                            && let Some(step_data) = entry.get_mut("data")
+                            && let Err(e) = save_json_report_if_requested(
+                                step_data,
+                                Some(path.as_str()),
+                                *keep_samples,
+                            )
+                            .await
+                        {
+                            return tool_err(e, &[]);
                         }
                     }
                 }
@@ -1468,6 +1530,40 @@ impl GodotMcpServer {
                 let mut content = vec![ContentBlock::text(summary)];
                 content.extend(images);
                 Ok(CallToolResult::success(content))
+            }
+            Err(e) => tool_err(e, &[]),
+        }
+    }
+
+    #[tool(
+        description = "Capture a time-windowed or frame-counted performance profile of a live running Godot game via GodotMcpRuntime: samples Performance monitors (frame time, FPS, process/physics/navigation CPU, draw calls, primitives, memory, nodes/orphans, auto-detected 2D/3D physics, custom monitors) and optional per-viewport GPU/CPU render timing (measure_gpu=true). Supports immediate blocking capture ('capture'), async 'start'/'stop'/'status' (including collecting startup profiles triggered via run_project profile_on_start), spike/hitch detection, and optional full JSON export via save_to_path."
+    )]
+    async fn runtime_playtest_profile(
+        &self,
+        Parameters(p): Parameters<RuntimePlaytestProfileParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let built = match build_profile_command(&p) {
+            Ok(v) => v,
+            Err((msg, hints)) => return tool_err(msg, &hints),
+        };
+
+        let host = p.host.as_deref().unwrap_or(&self.config.bridge_host);
+        let port = p.port.unwrap_or(self.config.runtime_port);
+        match send_runtime_command(host, port, built.command, built.params, built.timeout_secs)
+            .await
+        {
+            Ok(mut data) => {
+                if built.save_to_path.is_some()
+                    && let Err(e) = save_json_report_if_requested(
+                        &mut data,
+                        built.save_to_path.as_deref(),
+                        built.keep_samples_in_response,
+                    )
+                    .await
+                {
+                    return tool_err(e, &[]);
+                }
+                ok_json(&data)
             }
             Err(e) => tool_err(e, &[]),
         }
@@ -1809,11 +1905,169 @@ fn build_mutate_command(p: &RuntimePlaytestMutateParams) -> BuildCmdResult {
     }
 }
 
+struct BuiltProfileCommand {
+    command: &'static str,
+    params: Value,
+    timeout_secs: u64,
+    save_to_path: Option<String>,
+    keep_samples_in_response: bool,
+    est_duration_ms: u64,
+    est_frames: u64,
+}
+
+fn build_profile_command(
+    p: &RuntimePlaytestProfileParams,
+) -> Result<BuiltProfileCommand, (String, Vec<&'static str>)> {
+    let action = p
+        .action
+        .as_deref()
+        .unwrap_or("capture")
+        .trim()
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "capture" | "start" | "stop" | "status" => {}
+        other => {
+            return Err((
+                format!("Unknown runtime_playtest_profile action '{other}'"),
+                vec!["Use action: 'capture' (default), 'start', 'stop', or 'status'"],
+            ));
+        }
+    }
+
+    if let Some(dur) = p.duration_ms
+        && dur > 300_000
+    {
+        return Err((
+            format!("duration_ms ({dur}) exceeds maximum of 300000 ms (5 minutes)"),
+            vec!["Pass duration_ms <= 300000"],
+        ));
+    }
+
+    if let Some(frames) = p.frames
+        && frames > 36_000
+    {
+        return Err((
+            format!("frames ({frames}) exceeds maximum of 36000"),
+            vec!["Pass frames <= 36000"],
+        ));
+    }
+
+    if let Some(thr) = p.spike_threshold_ms
+        && (!thr.is_finite() || thr <= 0.0)
+    {
+        return Err((
+            "spike_threshold_ms must be a positive finite number".to_string(),
+            vec![],
+        ));
+    }
+
+    if let Some(max_sp) = p.max_spikes
+        && (max_sp == 0 || max_sp > 50)
+    {
+        return Err((
+            "max_spikes must be between 1 and 50".to_string(),
+            vec![],
+        ));
+    }
+
+    let save_to_path = if matches!(action.as_str(), "capture" | "stop") {
+        if let Some(dest) = &p.save_to_path {
+            validate_output_file_path(dest).map_err(|e| (e.to_string(), vec![]))?;
+            Some(dest.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let keep_samples_in_response = p.include_samples.unwrap_or(false);
+    let request_samples_from_bridge = keep_samples_in_response || save_to_path.is_some();
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("action".to_string(), Value::String(action.clone()));
+
+    let frames = p.frames.unwrap_or(0);
+    let duration_ms = match action.as_str() {
+        "capture" => {
+            if frames > 0 {
+                0
+            } else {
+                p.duration_ms.unwrap_or(5000).max(1)
+            }
+        }
+        "start" => p.duration_ms.unwrap_or(0),
+        _ => 0,
+    };
+    let warmup_ms = p.warmup_ms.unwrap_or(0);
+    let warmup_frames = p.warmup_frames.unwrap_or(0);
+
+    if matches!(action.as_str(), "capture" | "start") {
+        obj.insert("duration_ms".to_string(), json!(duration_ms));
+        obj.insert("frames".to_string(), json!(frames));
+        obj.insert("warmup_ms".to_string(), json!(warmup_ms));
+        obj.insert("warmup_frames".to_string(), json!(warmup_frames));
+        obj.insert(
+            "measure_gpu".to_string(),
+            Value::Bool(p.measure_gpu.unwrap_or(false)),
+        );
+        if let Some(custom) = &p.custom_monitors {
+            obj.insert("custom_monitors".to_string(), json!(custom));
+        }
+    }
+
+    if let Some(thr) = p.spike_threshold_ms {
+        obj.insert("spike_threshold_ms".to_string(), json!(thr));
+    }
+    if let Some(max_sp) = p.max_spikes {
+        obj.insert("max_spikes".to_string(), json!(max_sp));
+    }
+
+    if matches!(action.as_str(), "capture" | "stop") {
+        if p.include_samples.is_some() || save_to_path.is_some() {
+            obj.insert(
+                "include_samples".to_string(),
+                Value::Bool(request_samples_from_bridge),
+            );
+        }
+    } else if action == "start" && let Some(inc) = p.include_samples {
+        obj.insert("include_samples".to_string(), Value::Bool(inc));
+    }
+
+    let (timeout_secs, est_duration_ms, est_frames) = if action == "capture" {
+        let est_dur = u64::from(warmup_ms) + u64::from(duration_ms);
+        let est_fr = u64::from(warmup_frames) + u64::from(frames);
+        let timeout = 30 + (est_dur / 1000) + (est_fr / 5);
+        (timeout, est_dur, est_fr)
+    } else if action == "stop" {
+        (25, 0, 1)
+    } else {
+        (15, 0, 1)
+    };
+
+    Ok(BuiltProfileCommand {
+        command: "profile_performance",
+        params: Value::Object(obj),
+        timeout_secs,
+        save_to_path,
+        keep_samples_in_response,
+        est_duration_ms,
+        est_frames,
+    })
+}
+
+enum StepSaveTarget {
+    None,
+    Png(String),
+    ProfileJson { path: String, keep_samples: bool },
+}
+
 struct NormalizedSequenceStep {
     command: &'static str,
     params: Value,
     label: Option<String>,
-    save_to_path: Option<String>,
+    save_target: StepSaveTarget,
     est_duration_ms: u64,
     est_frames: u64,
 }
@@ -1826,6 +2080,8 @@ fn is_known_sequence_selector(s: &str) -> bool {
             | "state"
             | "screenshot"
             | "capture_screenshot"
+            | "profile"
+            | "profile_performance"
             | "action"
             | "input_action"
             | "key"
@@ -1950,6 +2206,7 @@ fn normalize_sequence_step(
         "get_node_properties" => "node",
         "find_nodes" => "find",
         "capture_screenshot" => "screenshot",
+        "profile_performance" => "profile",
         other => other,
     };
 
@@ -1974,7 +2231,7 @@ fn normalize_sequence_step(
                 command,
                 params,
                 label,
-                save_to_path: None,
+                save_target: StepSaveTarget::None,
                 est_duration_ms,
                 est_frames,
             })
@@ -1996,7 +2253,7 @@ fn normalize_sequence_step(
                 command,
                 params,
                 label,
-                save_to_path: None,
+                save_target: StepSaveTarget::None,
                 est_duration_ms: 0,
                 est_frames,
             })
@@ -2012,7 +2269,7 @@ fn normalize_sequence_step(
                 command,
                 params,
                 label,
-                save_to_path: None,
+                save_target: StepSaveTarget::None,
                 est_duration_ms: 0,
                 est_frames: 1,
             })
@@ -2021,22 +2278,47 @@ fn normalize_sequence_step(
             let params_typed: RuntimePlaytestScreenshotParams =
                 serde_json::from_value(Value::Object(merged))
                     .map_err(|e| format!("Step {idx} (screenshot): {e}"))?;
-            if let Some(dest) = &params_typed.save_to_path {
-                validate_output_file_path(dest).map_err(|e| format!("Step {idx}: {e}"))?;
-            }
+            let save_target = if let Some(dest) = params_typed.save_to_path {
+                validate_output_file_path(&dest).map_err(|e| format!("Step {idx}: {e}"))?;
+                StepSaveTarget::Png(dest)
+            } else {
+                StepSaveTarget::None
+            };
             Ok(NormalizedSequenceStep {
                 command: "capture_screenshot",
                 params: json!({
                     "max_width": params_typed.max_width.unwrap_or(0),
                 }),
                 label,
-                save_to_path: params_typed.save_to_path,
+                save_target,
                 est_duration_ms: 0,
                 est_frames: 5,
             })
         }
+        "profile" => {
+            let params_typed: RuntimePlaytestProfileParams =
+                serde_json::from_value(Value::Object(merged))
+                    .map_err(|e| format!("Step {idx} (profile): {e}"))?;
+            let built = build_profile_command(&params_typed)
+                .map_err(|(m, _)| format!("Step {idx}: {m}"))?;
+            let save_target = match built.save_to_path {
+                Some(path) => StepSaveTarget::ProfileJson {
+                    path,
+                    keep_samples: built.keep_samples_in_response,
+                },
+                None => StepSaveTarget::None,
+            };
+            Ok(NormalizedSequenceStep {
+                command: built.command,
+                params: built.params,
+                label,
+                save_target,
+                est_duration_ms: built.est_duration_ms,
+                est_frames: built.est_frames,
+            })
+        }
         other => Err(format!(
-            "Step {idx}: unknown step type '{other}'. Expected an input kind, mutate operation, state mode, or 'screenshot'."
+            "Step {idx}: unknown step type '{other}'. Expected an input kind, mutate operation, state mode, 'screenshot', or 'profile'."
         )),
     }
 }
@@ -2047,7 +2329,7 @@ Godot Engine MCP Server (Rust). Recommended workflow for game development:\n\
 2. Author or modify scenes safely with `create_scene`, `inspect_scene`, `add_node`, `update_node`, `delete_node`, `instantiate_scene`, `connect_signal`, and `load_sprite` (avoid hand-editing complex `.tscn` headers).\n\
 3. After writing `.gd` scripts, run `validate_script` (which runs inside the project's autoload context) to catch GDScript parse, compile, and type errors before launching.\n\
 4. After adding new textures/audio/3D assets, run `import_resources` so Godot builds `.import` metadata.\n\
-5. For static visual checks use `capture_scene_screenshot`, or `record_scene_movie` to save a short `.ogv`/`.avi`/`.png` recording via `--write-movie` with custom duration, FPS, resolution, and muted audio. For autonomous playtesting, call `run_project` (which injects `GodotMcpRuntime` automatically with zero project changes), inspect state (`runtime_playtest_state` supporting scoped `tree`, `find`, and batch `node_paths`), drive inputs (`runtime_playtest_input` supporting Control/Node2D `node_path`, `canvas_coords`, `world_coords`, `ScrollContainer` auto-scroll, and occlusion reporting), mutate state or pause/step frames (`runtime_playtest_mutate`), run multi-step deterministic flows (`runtime_playtest_sequence`), capture screenshots (`runtime_playtest_screenshot`), inspect logs (`get_debug_output`), and close with `stop_project`.\n\
+5. For static visual checks use `capture_scene_screenshot`, or `record_scene_movie` to save a short `.ogv`/`.avi`/`.png` recording via `--write-movie` with custom duration, FPS, resolution, and muted audio. For autonomous playtesting, call `run_project` (which injects `GodotMcpRuntime` automatically with zero project changes, and supports `profile_on_start: true` for frame-0 startup profiling), inspect state (`runtime_playtest_state` supporting scoped `tree`, `find`, and batch `node_paths`), drive inputs (`runtime_playtest_input` supporting Control/Node2D `node_path`, `canvas_coords`, `world_coords`, `ScrollContainer` auto-scroll, and occlusion reporting), mutate state or pause/step frames (`runtime_playtest_mutate`), run multi-step deterministic flows (`runtime_playtest_sequence`), capture time-windowed or start/stop performance profiles (`runtime_playtest_profile` with `Performance` counters, spike detection, and opt-in `measure_gpu`), capture screenshots (`runtime_playtest_screenshot`), inspect logs (`get_debug_output`), and close with `stop_project`.\n\
 6. Calling `launch_editor` automatically installs and enables `godot_mcp_bridge` by default (pass `auto_install_bridge: false` to opt out), enabling `editor_bridge` to rescan files, open scene tabs, play/stop in-editor, or screenshot the 2D/3D editor viewports.";
 
 #[tool_handler(router = self.tool_router)]

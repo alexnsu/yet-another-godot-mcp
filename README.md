@@ -75,7 +75,7 @@ The server speaks MCP over `stdio` (`stdin`/`stdout`) and logs only to `stderr`:
 │   ├── server/
 │   │   ├── mod.rs           # rmcp ServerHandler wiring and server metadata
 │   │   ├── params.rs        # Strongly-typed tool parameter structs (schemars)
-│   │   └── tools.rs         # All 34 MCP tool handlers
+│   │   └── tools.rs         # All 35 MCP tool handlers
 │   └── godot/
 │       ├── discovery.rs     # Multi-platform + Windows Steam library Godot discovery
 │       ├── project.rs       # Direct Rust project.godot parsing & asset inventory
@@ -135,7 +135,7 @@ godot-mcp (single Rust binary, rmcp 3.11)
 
 ---
 
-## Available Tools (34)
+## Available Tools (35)
 
 ### Environment & Project Configuration
 | Tool | Description |
@@ -190,3 +190,4 @@ godot-mcp (single Rust binary, rmcp 3.11)
 | `runtime_playtest_screenshot` | Capture a live PNG screenshot of the currently running game viewport mid-playtest. |
 | `runtime_playtest_mutate` | Mutate properties, call methods, switch/reload scenes, or control execution (`pause`, `resume`, `step_frames`, `set_time_scale`). |
 | `runtime_playtest_sequence` | Execute an ordered multi-step sequence of inputs, waits, pause/step controls, mutations, state reads, and screenshots atomically inside `GodotMcpRuntime`. |
+| `runtime_playtest_profile` | Capture time-windowed or start/stop performance profiles (`Performance` monitors, spike/hitch detection, opt-in per-viewport GPU/CPU render timing, boot profiling, and optional JSON export). |

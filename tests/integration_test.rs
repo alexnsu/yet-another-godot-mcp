@@ -72,7 +72,7 @@ fn write_minimal_project(dir: &Path, name: &str) {
 }
 
 #[tokio::test]
-async fn mcp_protocol_lists_all_34_tools_and_detects_godot() {
+async fn mcp_protocol_lists_all_35_tools_and_detects_godot() {
     let (client, shutdown, server_task) = spawn_in_memory_mcp(ServerConfig::default()).await;
 
     let peer_info = client
@@ -126,11 +126,12 @@ async fn mcp_protocol_lists_all_34_tools_and_detects_godot() {
         "runtime_playtest_screenshot",
         "runtime_playtest_mutate",
         "runtime_playtest_sequence",
+        "runtime_playtest_profile",
     ];
     assert_eq!(
         tools.len(),
         expected.len(),
-        "Expected 34 MCP tools, found {}: {:?}",
+        "Expected 35 MCP tools, found {}: {:?}",
         tools.len(),
         names
     );
@@ -308,7 +309,7 @@ async fn runtime_bridge_tcp_round_trip() {
     let sample_b64_clone = sample_b64.clone();
 
     let mock_runtime = tokio::spawn(async move {
-        for _ in 0..8 {
+        for _ in 0..9 {
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = stream.into_split();
             let mut line = String::new();
@@ -320,7 +321,7 @@ async fn runtime_bridge_tcp_round_trip() {
                 "ping" => json!({
                     "id": req["id"],
                     "ok": true,
-                    "data": { "bridge_version": "0.3.0", "fps": 60 }
+                    "data": { "bridge_version": "0.4.0", "fps": 60 }
                 }),
                 "input_action" => json!({
                     "id": req["id"],
@@ -363,6 +364,25 @@ async fn runtime_bridge_tcp_round_trip() {
                         "results": [
                             { "index": 0, "command": "pause", "ok": true, "data": { "paused": true } },
                             { "index": 1, "command": "capture_screenshot", "ok": true, "data": { "width": 1, "height": 1, "png_base64": sample_b64_clone } }
+                        ]
+                    }
+                }),
+                "profile_performance" => json!({
+                    "id": req["id"],
+                    "ok": true,
+                    "data": {
+                        "action": req["params"]["action"],
+                        "duration_ms": 500.0,
+                        "frames_sampled": 2,
+                        "measure_gpu": req["params"]["measure_gpu"],
+                        "measure_gpu_active": false,
+                        "metrics": {
+                            "frame_time_ms": { "min": 16.0, "avg": 16.5, "p50": 16.5, "p95": 16.95, "p99": 16.99, "max": 17.0, "start": 16.0, "end": 17.0, "delta": 1.0 }
+                        },
+                        "worst_frames": [],
+                        "samples": [
+                            { "frame_index": 0, "frame_time_ms": 16.0 },
+                            { "frame_index": 1, "frame_time_ms": 17.0 }
                         ]
                     }
                 }),
@@ -486,6 +506,33 @@ async fn runtime_bridge_tcp_round_trip() {
         ContentBlock::Image(img) => img.mime_type == "image/png" && img.data == sample_b64,
         _ => false,
     }));
+
+    let tmp_prof = TempDir::new().unwrap();
+    let prof_file = tmp_prof.path().join("profile_out.json");
+    let prof_res = client
+        .call_tool(
+            CallToolRequestParams::new("runtime_playtest_profile").with_arguments(call_args(
+                json!({
+                    "action": "capture",
+                    "duration_ms": 500,
+                    "measure_gpu": true,
+                    "include_samples": false,
+                    "save_to_path": prof_file.display().to_string()
+                }),
+            )),
+        )
+        .await
+        .unwrap();
+    let prof_json = parse_tool_json(&prof_res);
+    assert_eq!(prof_json["frames_sampled"], json!(2));
+    assert!(
+        prof_json.get("samples").is_none(),
+        "samples must be stripped from MCP response when include_samples=false"
+    );
+    assert!(prof_file.is_file());
+    let saved_prof: Value =
+        serde_json::from_str(&std::fs::read_to_string(&prof_file).unwrap()).unwrap();
+    assert_eq!(saved_prof["samples"].as_array().unwrap().len(), 2);
 
     client.cancel().await.unwrap();
     shutdown.shutdown().await;
@@ -2971,6 +3018,398 @@ async fn record_scene_movie_e2e_ogv_png_and_override_cfg_cleanup() {
     assert!(
         !override_path.exists(),
         "Temporary override.cfg should be deleted when none existed before"
+    );
+
+    client.cancel().await.unwrap();
+    shutdown.shutdown().await;
+    let _ = server_task.await;
+}
+
+fn assert_metric_stats_valid(name: &str, stats: &Value) {
+    let min = stats["min"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("metric '{name}' missing numeric 'min': {stats}"));
+    let avg = stats["avg"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("metric '{name}' missing numeric 'avg': {stats}"));
+    let p50 = stats["p50"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("metric '{name}' missing numeric 'p50': {stats}"));
+    let p95 = stats["p95"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("metric '{name}' missing numeric 'p95': {stats}"));
+    let p99 = stats["p99"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("metric '{name}' missing numeric 'p99': {stats}"));
+    let max = stats["max"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("metric '{name}' missing numeric 'max': {stats}"));
+    let start = stats["start"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("metric '{name}' missing numeric 'start': {stats}"));
+    let end = stats["end"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("metric '{name}' missing numeric 'end': {stats}"));
+    let delta = stats["delta"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("metric '{name}' missing numeric 'delta': {stats}"));
+
+    assert!(
+        min <= avg && avg <= max,
+        "metric '{name}': expected min({min}) <= avg({avg}) <= max({max})"
+    );
+    assert!(
+        min <= p50 && p50 <= p95 && p95 <= p99 && p99 <= max,
+        "metric '{name}': expected min({min}) <= p50({p50}) <= p95({p95}) <= p99({p99}) <= max({max})"
+    );
+    assert!(
+        ((end - start) - delta).abs() < 0.01,
+        "metric '{name}': expected delta({delta}) ~= end({end}) - start({start})"
+    );
+}
+
+#[tokio::test]
+async fn runtime_playtest_profile_live_bridge_e2e() {
+    let proj_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("godot_live_bridge_test");
+    assert!(
+        proj_dir.join("project.godot").is_file(),
+        "Expected godot_live_bridge_test fixture at {}",
+        proj_dir.display()
+    );
+    let proj_str = proj_dir.display().to_string();
+
+    let runtime_port = pick_free_port().await;
+    let cfg = ServerConfig {
+        runtime_port,
+        ..Default::default()
+    };
+    let (client, shutdown, server_task) = spawn_in_memory_mcp(cfg).await;
+
+    // 0. Error handling when bridge is not running
+    let not_running = client
+        .call_tool(
+            CallToolRequestParams::new("runtime_playtest_profile")
+                .with_arguments(call_args(json!({ "action": "status" }))),
+        )
+        .await
+        .unwrap();
+    assert!(
+        not_running.is_error.unwrap_or(false),
+        "Expected error when runtime bridge is not running"
+    );
+
+    // 1. Startup profiling via run_project(profile_on_start=true, profile_duration_ms=400, profile_measure_gpu=true)
+    let run_json = parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("run_project").with_arguments(call_args(json!({
+                    "project_path": &proj_str,
+                    "session_id": "profile_live_e2e",
+                    "headless": false,
+                    "profile_on_start": true,
+                    "profile_duration_ms": 400,
+                    "profile_measure_gpu": true
+                }))),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(run_json["profile_on_start"], json!(true));
+    wait_for_runtime_ping(&client, runtime_port).await;
+
+    // Wait for boot profile to auto-complete (400ms window)
+    let mut boot_ready = false;
+    for _ in 0..40 {
+        let status = parse_tool_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("runtime_playtest_profile")
+                        .with_arguments(call_args(json!({ "action": "status" }))),
+                )
+                .await
+                .unwrap(),
+        );
+        if status["completed_report_ready"] == json!(true) {
+            assert_eq!(status["active"], json!(false));
+            assert_eq!(status["measure_gpu_active"], json!(false));
+            boot_ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(boot_ready, "Boot profile did not auto-complete within 4s");
+
+    let boot_report = parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("runtime_playtest_profile")
+                    .with_arguments(call_args(json!({ "action": "stop" }))),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(boot_report["started_on_boot"], json!(true), "{boot_report}");
+    assert_eq!(boot_report["measure_gpu"], json!(true), "{boot_report}");
+    assert_eq!(
+        boot_report["measure_gpu_active"],
+        json!(false),
+        "{boot_report}"
+    );
+    assert!(
+        boot_report["frames_sampled"].as_u64().unwrap_or(0) > 0,
+        "Expected frames_sampled > 0: {boot_report}"
+    );
+    let boot_metrics = boot_report["metrics"].as_object().unwrap();
+    assert!(boot_metrics.contains_key("frame_time_ms"));
+    assert!(boot_metrics.contains_key("render_cpu_ms"));
+    assert!(boot_metrics.contains_key("render_gpu_ms"));
+    for (k, v) in boot_metrics {
+        assert_metric_stats_valid(k, v);
+    }
+
+    // 2. Immediate blocking capture with warmup, spike threshold, and save_to_path
+    let tmp = TempDir::new().unwrap();
+    let export_path = tmp.path().join("captures").join("live_profile.json");
+    let capture_report = parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("runtime_playtest_profile").with_arguments(call_args(
+                    json!({
+                        "action": "capture",
+                        "duration_ms": 400,
+                        "warmup_frames": 2,
+                        "measure_gpu": false,
+                        "spike_threshold_ms": 0.001,
+                        "max_spikes": 3,
+                        "include_samples": false,
+                        "save_to_path": export_path.display().to_string()
+                    }),
+                )),
+            )
+            .await
+            .unwrap(),
+    );
+    let cap_frames = capture_report["frames_sampled"].as_u64().unwrap_or(0);
+    assert!(cap_frames > 0, "Expected frames_sampled > 0: {capture_report}");
+    assert!(
+        capture_report["warmup_frames_skipped"].as_u64().unwrap_or(0) >= 2,
+        "{capture_report}"
+    );
+    assert_eq!(capture_report["measure_gpu"], json!(false));
+    assert_eq!(capture_report["measure_gpu_active"], json!(false));
+    assert_eq!(
+        capture_report["spike_count"].as_u64().unwrap_or(0),
+        cap_frames,
+        "With 0.001ms threshold, all sampled frames should be flagged as spikes"
+    );
+    let worst = capture_report["worst_frames"].as_array().unwrap();
+    assert!(!worst.is_empty() && worst.len() <= 3);
+    for w in worst {
+        assert_eq!(w["is_spike"], json!(true));
+    }
+    for pair in worst.windows(2) {
+        assert!(
+            pair[0]["frame_time_ms"].as_f64().unwrap() >= pair[1]["frame_time_ms"].as_f64().unwrap(),
+            "worst_frames must be sorted descending by frame_time_ms"
+        );
+    }
+
+    let cap_metrics = capture_report["metrics"].as_object().unwrap();
+    for required in [
+        "frame_time_ms",
+        "fps",
+        "process_time_ms",
+        "physics_process_time_ms",
+        "navigation_process_time_ms",
+        "physics_ticks_per_frame",
+        "draw_calls",
+        "render_objects",
+        "primitives",
+        "memory_static_bytes",
+        "video_mem_bytes",
+        "texture_mem_bytes",
+        "buffer_mem_bytes",
+        "objects",
+        "nodes",
+        "orphan_nodes",
+        "physics_2d_active_objects",
+        "physics_2d_collision_pairs",
+        "physics_2d_island_count",
+    ] {
+        assert!(
+            cap_metrics.contains_key(required),
+            "Missing metric '{required}' in {cap_metrics:?}"
+        );
+    }
+    assert!(
+        !cap_metrics.contains_key("render_cpu_ms") && !cap_metrics.contains_key("render_gpu_ms"),
+        "render_cpu_ms/render_gpu_ms should be omitted when measure_gpu=false"
+    );
+    assert!(
+        !cap_metrics.contains_key("physics_3d_active_objects"),
+        "3D physics metrics should not clutter a pure 2D scene"
+    );
+    for (k, v) in cap_metrics {
+        assert_metric_stats_valid(k, v);
+    }
+    assert!(
+        capture_report.get("samples").is_none(),
+        "samples must be omitted from MCP response when include_samples=false"
+    );
+    assert!(export_path.is_file());
+    let disk_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&export_path).unwrap()).unwrap();
+    assert_eq!(
+        disk_json["samples"].as_array().unwrap().len() as u64,
+        cap_frames
+    );
+
+    // 3. Async start / status / parallel gameplay input / stop + measure_gpu toggle check
+    let started = parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("runtime_playtest_profile").with_arguments(call_args(
+                    json!({
+                        "action": "start",
+                        "measure_gpu": true,
+                        "spike_threshold_ms": 50.0
+                    }),
+                )),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(started["started"], json!(true));
+    assert_eq!(started["active"], json!(true));
+    assert_eq!(started["measure_gpu"], json!(true));
+    assert_eq!(started["measure_gpu_active"], json!(true));
+
+    // Starting a second capture while active must return a clean error
+    let dup_start = client
+        .call_tool(
+            CallToolRequestParams::new("runtime_playtest_profile")
+                .with_arguments(call_args(json!({ "action": "start" }))),
+        )
+        .await
+        .unwrap();
+    assert!(
+        dup_start.is_error.unwrap_or(false),
+        "Expected error when starting a capture while one is already active"
+    );
+
+    let mid_status = parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("runtime_playtest_profile")
+                    .with_arguments(call_args(json!({ "action": "status" }))),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(mid_status["active"], json!(true));
+    assert_eq!(mid_status["measure_gpu_active"], json!(true));
+
+    // Drive live game input while profiling is active in background
+    parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("runtime_playtest_input").with_arguments(call_args(
+                    json!({
+                        "kind": "click",
+                        "node_path": "UI/StartButton"
+                    }),
+                )),
+            )
+            .await
+            .unwrap(),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let stopped = parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("runtime_playtest_profile").with_arguments(call_args(
+                    json!({
+                        "action": "stop",
+                        "include_samples": true
+                    }),
+                )),
+            )
+            .await
+            .unwrap(),
+    );
+    let stop_frames = stopped["frames_sampled"].as_u64().unwrap_or(0);
+    assert!(stop_frames > 0, "{stopped}");
+    assert_eq!(stopped["measure_gpu"], json!(true));
+    assert_eq!(stopped["measure_gpu_active"], json!(false));
+    assert!(stopped["metrics"]["render_cpu_ms"].is_object());
+    assert!(stopped["metrics"]["render_gpu_ms"].is_object());
+    assert_eq!(
+        stopped["samples"].as_array().unwrap().len() as u64,
+        stop_frames
+    );
+    for (k, v) in stopped["metrics"].as_object().unwrap() {
+        assert_metric_stats_valid(k, v);
+    }
+
+    // Verify clean state after stop (no leaked measure_gpu, no active session)
+    let idle_status = parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("runtime_playtest_profile")
+                    .with_arguments(call_args(json!({ "action": "status" }))),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(idle_status["active"], json!(false));
+    assert_eq!(idle_status["phase"], json!("idle"));
+    assert_eq!(idle_status["measure_gpu_active"], json!(false));
+    assert_eq!(idle_status["completed_report_ready"], json!(false));
+
+    // Stopping again when idle must error cleanly
+    let dup_stop = client
+        .call_tool(
+            CallToolRequestParams::new("runtime_playtest_profile")
+                .with_arguments(call_args(json!({ "action": "stop" }))),
+        )
+        .await
+        .unwrap();
+    assert!(dup_stop.is_error.unwrap_or(false));
+
+    // 4. Frame-counted capture without measure_gpu
+    let frame_cap = parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("runtime_playtest_profile").with_arguments(call_args(
+                    json!({
+                        "action": "capture",
+                        "frames": 6,
+                        "measure_gpu": false
+                    }),
+                )),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(frame_cap["frames_sampled"], json!(6));
+    assert_eq!(frame_cap["measure_gpu"], json!(false));
+    assert_eq!(frame_cap["measure_gpu_active"], json!(false));
+    assert!(frame_cap["metrics"].get("render_gpu_ms").is_none());
+
+    let stop_json = parse_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("stop_project")
+                    .with_arguments(call_args(json!({ "session_id": "profile_live_e2e" }))),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        stop_json["sessions"][0]["diagnostics"],
+        json!([]),
+        "Expected zero Godot runtime errors/warnings during profiling"
     );
 
     client.cancel().await.unwrap();

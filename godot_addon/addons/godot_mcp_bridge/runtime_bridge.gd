@@ -1,11 +1,14 @@
 extends Node
 
 signal _step_finished
+signal _profile_finished
 
 const DEFAULT_PORT := 6506
 const BIND_HOST := "127.0.0.1"
 const CHUNK_SIZE := 16384
 const SEND_TIMEOUT_MSEC := 10000
+const MAX_PROFILE_FRAMES := 36000
+const DEFAULT_SPIKE_THRESHOLD_MS := 33.33
 
 var _server: TCPServer = null
 var _port: int = DEFAULT_PORT
@@ -18,6 +21,40 @@ var _pressed_mouse_mask: int = 0
 var _step_remaining: int = 0
 var _step_physics: bool = true
 var _step_pause_after: bool = true
+
+# Performance profiler state
+var _prof_active: bool = false
+var _prof_blocking: bool = false
+var _prof_started_on_boot: bool = false
+var _prof_in_warmup: bool = false
+var _prof_start_usec: int = 0
+var _prof_warmup_start_usec: int = 0
+var _prof_last_frame_usec: int = 0
+var _prof_target_duration_ms: int = 0
+var _prof_target_frames: int = 0
+var _prof_warmup_ms: int = 0
+var _prof_warmup_frames: int = 0
+var _prof_warmup_frames_skipped: int = 0
+var _prof_measure_gpu: bool = false
+var _prof_measure_gpu_active: bool = false
+var _prof_measured_vp_rid: RID = RID()
+var _prof_spike_threshold_ms: float = DEFAULT_SPIKE_THRESHOLD_MS
+var _prof_max_spikes: int = 5
+var _prof_include_samples: bool = false
+var _prof_custom_monitor_names: Array[String] = []
+var _prof_custom_monitors_explicit: bool = false
+var _prof_missing_custom_monitors: Array[String] = []
+var _prof_last_custom_mod_time: int = -1
+var _prof_physics_ticks_this_frame: int = 0
+var _prof_physics_ticks_total: int = 0
+var _prof_start_scene_path: String = ""
+var _prof_scene_changed: bool = false
+var _prof_has_2d_activity: bool = false
+var _prof_has_3d_activity: bool = false
+var _prof_samples: Array[Dictionary] = []
+var _prof_has_completed_report: bool = false
+var _prof_completed_meta: Dictionary = {}
+var _prof_completed_samples: Array[Dictionary] = []
 
 
 func _ready() -> void:
@@ -41,9 +78,16 @@ func _ready() -> void:
 		_server = null
 		return
 	print("[godot_mcp_runtime] Playtest bridge listening on %s:%d" % [BIND_HOST, _port])
+	_maybe_start_boot_profiler()
 
 
 func _exit_tree() -> void:
+	_disable_gpu_measurement()
+	if _prof_active:
+		_prof_active = false
+		if _prof_blocking:
+			_prof_blocking = false
+			_profile_finished.emit()
 	if _step_remaining > 0:
 		_step_remaining = 0
 		_step_finished.emit()
@@ -58,6 +102,9 @@ func _exit_tree() -> void:
 
 
 func _physics_process(_delta: float) -> void:
+	if _prof_active and not _prof_in_warmup:
+		_prof_physics_ticks_this_frame += 1
+
 	if _step_remaining > 0 and _step_physics:
 		_step_remaining -= 1
 		if _step_remaining == 0:
@@ -66,13 +113,16 @@ func _physics_process(_delta: float) -> void:
 			_step_finished.emit()
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	if _step_remaining > 0 and not _step_physics:
 		_step_remaining -= 1
 		if _step_remaining == 0:
 			if _step_pause_after and is_inside_tree():
 				get_tree().paused = true
 			_step_finished.emit()
+
+	if _prof_active:
+		_profile_tick(delta)
 
 	if _server == null:
 		return
@@ -218,6 +268,8 @@ func _dispatch(command: String, params: Dictionary) -> Dictionary:
 			return _cmd_set_time_scale(params)
 		"execute_sequence":
 			return await _cmd_execute_sequence(params)
+		"profile_performance":
+			return await _cmd_profile_performance(params)
 		_:
 			return {"ok": false, "error": "Unknown runtime playtest command '%s'" % command}
 
@@ -266,7 +318,7 @@ func _cmd_ping() -> Dictionary:
 	return {
 		"ok": true,
 		"data": {
-			"bridge_version": "0.3.0",
+			"bridge_version": "0.4.0",
 			"port": _port,
 			"engine_version": Engine.get_version_info(),
 			"current_scene_path": cur_path,
@@ -1897,3 +1949,730 @@ func _cmd_execute_sequence(params: Dictionary) -> Dictionary:
 			"results": results,
 		},
 	}
+
+
+# =============================================================================
+# Performance Profiling (Phase 1: in-process Performance + RenderingServer)
+# =============================================================================
+
+func _env_is_truthy(val: String) -> bool:
+	var low := val.strip_edges().to_lower()
+	return low == "1" or low == "true" or low == "yes" or low == "on"
+
+
+func _maybe_start_boot_profiler() -> void:
+	var enabled := _env_is_truthy(OS.get_environment("GODOT_MCP_PROFILE_ON_START"))
+	var dur_ms := 0
+	var target_frames := 0
+	var measure_gpu := _env_is_truthy(OS.get_environment("GODOT_MCP_PROFILE_MEASURE_GPU"))
+	var include_samples := _env_is_truthy(OS.get_environment("GODOT_MCP_PROFILE_INCLUDE_SAMPLES"))
+	var spike_threshold := DEFAULT_SPIKE_THRESHOLD_MS
+
+	var env_dur := OS.get_environment("GODOT_MCP_PROFILE_DURATION_MS").strip_edges()
+	if env_dur.is_valid_int():
+		dur_ms = maxi(env_dur.to_int(), 0)
+
+	var env_frames := OS.get_environment("GODOT_MCP_PROFILE_FRAMES").strip_edges()
+	if env_frames.is_valid_int():
+		target_frames = maxi(env_frames.to_int(), 0)
+
+	var env_spike := OS.get_environment("GODOT_MCP_PROFILE_SPIKE_THRESHOLD_MS").strip_edges()
+	if env_spike.is_valid_float():
+		var parsed_spike := env_spike.to_float()
+		if parsed_spike > 0.0:
+			spike_threshold = parsed_spike
+
+	for raw_arg in OS.get_cmdline_user_args():
+		var arg := str(raw_arg).strip_edges()
+		if arg == "--mcp-profile-on-start":
+			enabled = true
+		elif arg == "--mcp-profile-measure-gpu":
+			measure_gpu = true
+		elif arg == "--mcp-profile-include-samples":
+			include_samples = true
+		elif arg.begins_with("--mcp-profile-duration-ms="):
+			var v := arg.substr("--mcp-profile-duration-ms=".length())
+			if v.is_valid_int():
+				dur_ms = maxi(v.to_int(), 0)
+		elif arg.begins_with("--mcp-profile-frames="):
+			var v := arg.substr("--mcp-profile-frames=".length())
+			if v.is_valid_int():
+				target_frames = maxi(v.to_int(), 0)
+		elif arg.begins_with("--mcp-profile-spike-threshold-ms="):
+			var v := arg.substr("--mcp-profile-spike-threshold-ms=".length())
+			if v.is_valid_float() and v.to_float() > 0.0:
+				spike_threshold = v.to_float()
+
+	if not enabled:
+		return
+
+	var boot_params := {
+		"duration_ms": dur_ms,
+		"frames": target_frames,
+		"warmup_ms": 0,
+		"warmup_frames": 0,
+		"measure_gpu": measure_gpu,
+		"spike_threshold_ms": spike_threshold,
+		"max_spikes": 5,
+		"include_samples": include_samples,
+	}
+	var res := _start_profiler(boot_params, false, true)
+	if bool(res.get("ok", false)):
+		print("[godot_mcp_runtime] Boot performance profiling started (duration_ms=%d, frames=%d, measure_gpu=%s)" % [
+			dur_ms,
+			target_frames,
+			str(measure_gpu),
+		])
+
+
+func _get_current_scene_path() -> String:
+	if not is_inside_tree():
+		return ""
+	var scene := get_tree().current_scene
+	if scene == null:
+		return ""
+	if not scene.scene_file_path.is_empty():
+		return scene.scene_file_path
+	return str(scene.name)
+
+
+func _detect_scene_dimensions() -> void:
+	if not is_inside_tree():
+		return
+	var scene := get_tree().current_scene
+	if scene == null:
+		return
+	if scene is Node2D:
+		_prof_has_2d_activity = true
+	elif scene is Node3D:
+		_prof_has_3d_activity = true
+	else:
+		for child in scene.get_children():
+			if child is Node2D:
+				_prof_has_2d_activity = true
+			elif child is Node3D:
+				_prof_has_3d_activity = true
+
+
+func _enable_gpu_measurement() -> bool:
+	var vp := get_viewport()
+	if vp == null:
+		return false
+	var rid := vp.get_viewport_rid()
+	if not rid.is_valid():
+		return false
+	RenderingServer.viewport_set_measure_render_time(rid, true)
+	_prof_measured_vp_rid = rid
+	_prof_measure_gpu_active = true
+	return true
+
+
+func _disable_gpu_measurement() -> void:
+	if _prof_measure_gpu_active:
+		if _prof_measured_vp_rid.is_valid():
+			RenderingServer.viewport_set_measure_render_time(_prof_measured_vp_rid, false)
+		_prof_measured_vp_rid = RID()
+		_prof_measure_gpu_active = false
+
+
+func _discover_custom_monitors() -> void:
+	if _prof_custom_monitors_explicit:
+		return
+	if not Performance.has_method("get_custom_monitor_names"):
+		return
+	var mod_time := int(Performance.get_monitor_modification_time()) if Performance.has_method("get_monitor_modification_time") else -1
+	if mod_time >= 0 and mod_time == _prof_last_custom_mod_time:
+		return
+	_prof_last_custom_mod_time = mod_time
+	var names: Array[String] = []
+	var raw_names = Performance.call("get_custom_monitor_names")
+	if raw_names is Array:
+		for raw_n in raw_names:
+			var s := str(raw_n)
+			if not s.is_empty() and not names.has(s):
+				names.append(s)
+	_prof_custom_monitor_names = names
+
+
+func _start_profiler(params: Dictionary, blocking: bool, started_on_boot: bool) -> Dictionary:
+	if _prof_active:
+		return {
+			"ok": false,
+			"error": "A performance profiling capture is already active. Call with action='stop' first or inspect with action='status'.",
+		}
+
+	# Clear any uncollected previous completed report
+	_prof_has_completed_report = false
+	_prof_completed_meta = {}
+	_prof_completed_samples.clear()
+
+	var target_frames := clampi(int(params.get("frames", 0)), 0, MAX_PROFILE_FRAMES)
+	var default_dur := 5000 if (blocking and target_frames <= 0) else 0
+	var target_duration_ms := clampi(int(params.get("duration_ms", default_dur)), 0, 300000)
+	if blocking and target_frames <= 0 and target_duration_ms <= 0:
+		target_duration_ms = 5000
+
+	var warmup_ms := clampi(int(params.get("warmup_ms", 0)), 0, 60000)
+	var warmup_frames := clampi(int(params.get("warmup_frames", 0)), 0, 6000)
+	var measure_gpu := bool(params.get("measure_gpu", false))
+	var spike_threshold := float(params.get("spike_threshold_ms", DEFAULT_SPIKE_THRESHOLD_MS))
+	if spike_threshold <= 0.0:
+		spike_threshold = DEFAULT_SPIKE_THRESHOLD_MS
+	var max_spikes := clampi(int(params.get("max_spikes", 5)), 1, 50)
+	var include_samples := bool(params.get("include_samples", false))
+
+	_prof_custom_monitor_names.clear()
+	_prof_missing_custom_monitors.clear()
+	_prof_last_custom_mod_time = -1
+	var raw_custom = params.get("custom_monitors", null)
+	if raw_custom is Array and not (raw_custom as Array).is_empty():
+		_prof_custom_monitors_explicit = true
+		for item in raw_custom:
+			var cname := str(item).strip_edges()
+			if cname.is_empty():
+				continue
+			if Performance.has_custom_monitor(StringName(cname)):
+				if not _prof_custom_monitor_names.has(cname):
+					_prof_custom_monitor_names.append(cname)
+			else:
+				if not _prof_missing_custom_monitors.has(cname):
+					_prof_missing_custom_monitors.append(cname)
+	else:
+		_prof_custom_monitors_explicit = false
+		_discover_custom_monitors()
+
+	var now_usec := Time.get_ticks_usec()
+	_prof_active = true
+	_prof_blocking = blocking
+	_prof_started_on_boot = started_on_boot
+	_prof_target_frames = target_frames
+	_prof_target_duration_ms = target_duration_ms
+	_prof_warmup_ms = warmup_ms
+	_prof_warmup_frames = warmup_frames
+	_prof_warmup_frames_skipped = 0
+	_prof_in_warmup = (warmup_ms > 0 or warmup_frames > 0)
+	_prof_warmup_start_usec = now_usec
+	_prof_start_usec = now_usec
+	_prof_last_frame_usec = now_usec
+	_prof_measure_gpu = measure_gpu
+	_prof_spike_threshold_ms = spike_threshold
+	_prof_max_spikes = max_spikes
+	_prof_include_samples = include_samples
+	_prof_physics_ticks_this_frame = 0
+	_prof_physics_ticks_total = 0
+	_prof_start_scene_path = _get_current_scene_path()
+	_prof_scene_changed = false
+	_prof_has_2d_activity = false
+	_prof_has_3d_activity = false
+	_prof_samples.clear()
+
+	_detect_scene_dimensions()
+
+	if _prof_measure_gpu:
+		_enable_gpu_measurement()
+
+	return {
+		"ok": true,
+		"data": {
+			"started": true,
+			"active": true,
+			"started_on_boot": _prof_started_on_boot,
+			"phase": "warmup" if _prof_in_warmup else "recording",
+			"measure_gpu": _prof_measure_gpu,
+			"measure_gpu_active": _prof_measure_gpu_active,
+			"target_duration_ms": _prof_target_duration_ms,
+			"target_frames": _prof_target_frames,
+			"warmup_ms": _prof_warmup_ms,
+			"warmup_frames": _prof_warmup_frames,
+			"spike_threshold_ms": _prof_spike_threshold_ms,
+			"max_spikes": _prof_max_spikes,
+		},
+	}
+
+
+func _capture_single_sample(now_usec: int, delta: float) -> Dictionary:
+	var frame_time_ms := float(now_usec - _prof_last_frame_usec) / 1000.0
+	_prof_last_frame_usec = now_usec
+	var elapsed_ms := float(now_usec - _prof_start_usec) / 1000.0
+
+	var p_ticks := _prof_physics_ticks_this_frame
+	_prof_physics_ticks_total += p_ticks
+	_prof_physics_ticks_this_frame = 0
+
+	var p2d_active := Performance.get_monitor(Performance.PHYSICS_2D_ACTIVE_OBJECTS)
+	var p2d_pairs := Performance.get_monitor(Performance.PHYSICS_2D_COLLISION_PAIRS)
+	var p2d_islands := Performance.get_monitor(Performance.PHYSICS_2D_ISLAND_COUNT)
+	if p2d_active > 0.0 or p2d_pairs > 0.0 or p2d_islands > 0.0:
+		_prof_has_2d_activity = true
+
+	var p3d_active := Performance.get_monitor(Performance.PHYSICS_3D_ACTIVE_OBJECTS)
+	var p3d_pairs := Performance.get_monitor(Performance.PHYSICS_3D_COLLISION_PAIRS)
+	var p3d_islands := Performance.get_monitor(Performance.PHYSICS_3D_ISLAND_COUNT)
+	if p3d_active > 0.0 or p3d_pairs > 0.0 or p3d_islands > 0.0:
+		_prof_has_3d_activity = true
+
+	var cur_scene := _get_current_scene_path()
+	if _prof_start_scene_path.is_empty() and not cur_scene.is_empty():
+		_prof_start_scene_path = cur_scene
+		_detect_scene_dimensions()
+	elif not _prof_start_scene_path.is_empty() and cur_scene != _prof_start_scene_path:
+		_prof_scene_changed = true
+		_detect_scene_dimensions()
+
+	var sample: Dictionary = {
+		"frame_index": _prof_samples.size(),
+		"engine_frame": Engine.get_process_frames(),
+		"elapsed_ms": elapsed_ms,
+		"frame_time_ms": frame_time_ms,
+		"delta_ms": delta * 1000.0,
+		"fps": Performance.get_monitor(Performance.TIME_FPS),
+		"process_time_ms": Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0,
+		"physics_process_time_ms": Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0,
+		"navigation_process_time_ms": Performance.get_monitor(Performance.TIME_NAVIGATION_PROCESS) * 1000.0,
+		"physics_ticks": p_ticks,
+		"draw_calls": Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME),
+		"render_objects": Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME),
+		"primitives": Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME),
+		"memory_static_bytes": Performance.get_monitor(Performance.MEMORY_STATIC),
+		"video_mem_bytes": Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED),
+		"texture_mem_bytes": Performance.get_monitor(Performance.RENDER_TEXTURE_MEM_USED),
+		"buffer_mem_bytes": Performance.get_monitor(Performance.RENDER_BUFFER_MEM_USED),
+		"objects": Performance.get_monitor(Performance.OBJECT_COUNT),
+		"nodes": Performance.get_monitor(Performance.OBJECT_NODE_COUNT),
+		"orphan_nodes": Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT),
+		"physics_2d_active_objects": p2d_active,
+		"physics_2d_collision_pairs": p2d_pairs,
+		"physics_2d_island_count": p2d_islands,
+		"physics_3d_active_objects": p3d_active,
+		"physics_3d_collision_pairs": p3d_pairs,
+		"physics_3d_island_count": p3d_islands,
+		"scene_path": cur_scene,
+	}
+
+	if _prof_measure_gpu_active and _prof_measured_vp_rid.is_valid():
+		sample["render_cpu_ms"] = RenderingServer.viewport_get_measured_render_time_cpu(_prof_measured_vp_rid)
+		sample["render_gpu_ms"] = RenderingServer.viewport_get_measured_render_time_gpu(_prof_measured_vp_rid)
+
+	_discover_custom_monitors()
+	if not _prof_custom_monitor_names.is_empty():
+		var custom_vals := {}
+		for cname in _prof_custom_monitor_names:
+			var sn := StringName(cname)
+			if Performance.has_custom_monitor(sn):
+				var val = Performance.get_custom_monitor(sn)
+				if val is int or val is float:
+					custom_vals[cname] = float(val)
+		if not custom_vals.is_empty():
+			sample["custom"] = custom_vals
+
+	return sample
+
+
+func _profile_tick(delta: float) -> void:
+	var now_usec := Time.get_ticks_usec()
+
+	if _prof_in_warmup:
+		_prof_warmup_frames_skipped += 1
+		var warmup_elapsed_ms := float(now_usec - _prof_warmup_start_usec) / 1000.0
+		var frames_ok := _prof_warmup_frames <= 0 or _prof_warmup_frames_skipped >= _prof_warmup_frames
+		var time_ok := _prof_warmup_ms <= 0 or warmup_elapsed_ms >= float(_prof_warmup_ms)
+		if frames_ok and time_ok:
+			_prof_in_warmup = false
+			_prof_start_usec = now_usec
+			_prof_last_frame_usec = now_usec
+			_prof_physics_ticks_this_frame = 0
+			_prof_start_scene_path = _get_current_scene_path()
+			_detect_scene_dimensions()
+		return
+
+	var sample := _capture_single_sample(now_usec, delta)
+	_prof_samples.append(sample)
+
+	var elapsed_ms := float(sample["elapsed_ms"])
+	var reached_frames := _prof_target_frames > 0 and _prof_samples.size() >= _prof_target_frames
+	var reached_duration := _prof_target_frames <= 0 and _prof_target_duration_ms > 0 and elapsed_ms >= float(_prof_target_duration_ms)
+	var reached_cap := _prof_samples.size() >= MAX_PROFILE_FRAMES
+	if reached_frames or reached_duration or reached_cap:
+		_finish_profiler()
+
+
+func _finish_profiler() -> void:
+	var now_usec := Time.get_ticks_usec()
+	_disable_gpu_measurement()
+	_detect_scene_dimensions()
+
+	var duration_ms := 0.0
+	if not _prof_in_warmup:
+		duration_ms = maxf(0.0, float(now_usec - _prof_start_usec) / 1000.0)
+
+	_prof_completed_meta = {
+		"started_on_boot": _prof_started_on_boot,
+		"duration_ms": duration_ms,
+		"warmup_frames_skipped": _prof_warmup_frames_skipped,
+		"physics_ticks_total": _prof_physics_ticks_total,
+		"measure_gpu": _prof_measure_gpu,
+		"spike_threshold_ms": _prof_spike_threshold_ms,
+		"max_spikes": _prof_max_spikes,
+		"include_samples": _prof_include_samples,
+		"start_scene_path": _prof_start_scene_path,
+		"end_scene_path": _get_current_scene_path(),
+		"scene_changed": _prof_scene_changed,
+		"has_2d_activity": _prof_has_2d_activity,
+		"has_3d_activity": _prof_has_3d_activity,
+		"missing_custom_monitors": _prof_missing_custom_monitors.duplicate(),
+		"hit_frame_cap": _prof_samples.size() >= MAX_PROFILE_FRAMES,
+	}
+	_prof_completed_samples = _prof_samples
+	_prof_samples = []
+	_prof_has_completed_report = true
+	_prof_active = false
+	_prof_in_warmup = false
+
+	if _prof_blocking:
+		_prof_blocking = false
+		_profile_finished.emit()
+
+
+func _round3(v: float) -> float:
+	return round(v * 1000.0) / 1000.0
+
+
+func _percentile_sorted(sorted_vals: Array[float], pct: float) -> float:
+	var n := sorted_vals.size()
+	if n == 0:
+		return 0.0
+	if n == 1:
+		return sorted_vals[0]
+	var pos := clampf(pct / 100.0, 0.0, 1.0) * float(n - 1)
+	var lo := int(floor(pos))
+	var hi := mini(lo + 1, n - 1)
+	var frac := pos - float(lo)
+	return lerpf(sorted_vals[lo], sorted_vals[hi], frac)
+
+
+func _compute_metric_stats(raw_vals: Array[float]) -> Dictionary:
+	var n := raw_vals.size()
+	if n == 0:
+		return {
+			"min": 0.0,
+			"avg": 0.0,
+			"p50": 0.0,
+			"p95": 0.0,
+			"p99": 0.0,
+			"max": 0.0,
+			"start": 0.0,
+			"end": 0.0,
+			"delta": 0.0,
+		}
+
+	var start_v := raw_vals[0]
+	var end_v := raw_vals[n - 1]
+	var sum := 0.0
+	for v in raw_vals:
+		sum += v
+
+	var sorted_vals: Array[float] = []
+	sorted_vals.assign(raw_vals)
+	sorted_vals.sort()
+
+	var min_v := sorted_vals[0]
+	var max_v := sorted_vals[n - 1]
+	var avg_v := clampf(sum / float(n), min_v, max_v)
+	var p50_v := _percentile_sorted(sorted_vals, 50.0)
+	var p95_v := _percentile_sorted(sorted_vals, 95.0)
+	var p99_v := _percentile_sorted(sorted_vals, 99.0)
+
+	return {
+		"min": _round3(min_v),
+		"avg": _round3(avg_v),
+		"p50": _round3(p50_v),
+		"p95": _round3(p95_v),
+		"p99": _round3(p99_v),
+		"max": _round3(max_v),
+		"start": _round3(start_v),
+		"end": _round3(end_v),
+		"delta": _round3(end_v - start_v),
+	}
+
+
+func _build_profile_report(
+	meta: Dictionary,
+	samples: Array[Dictionary],
+	include_samples: bool,
+	spike_threshold_ms: float,
+	max_spikes: int,
+	action_label: String,
+) -> Dictionary:
+	var frame_count := samples.size()
+	var duration_ms := float(meta.get("duration_ms", 0.0))
+	var effective_fps := (float(frame_count) / (duration_ms / 1000.0)) if duration_ms > 0.0 and frame_count > 0 else 0.0
+	var measure_gpu := bool(meta.get("measure_gpu", false))
+	var has_2d := bool(meta.get("has_2d_activity", false))
+	var has_3d := bool(meta.get("has_3d_activity", false))
+	var scene_changed := bool(meta.get("scene_changed", false))
+
+	var metric_keys: Array[String] = [
+		"frame_time_ms",
+		"fps",
+		"process_time_ms",
+		"physics_process_time_ms",
+		"navigation_process_time_ms",
+		"physics_ticks",
+		"draw_calls",
+		"render_objects",
+		"primitives",
+		"memory_static_bytes",
+		"video_mem_bytes",
+		"texture_mem_bytes",
+		"buffer_mem_bytes",
+		"objects",
+		"nodes",
+		"orphan_nodes",
+	]
+	if measure_gpu:
+		metric_keys.append("render_cpu_ms")
+		metric_keys.append("render_gpu_ms")
+	if has_2d:
+		metric_keys.append("physics_2d_active_objects")
+		metric_keys.append("physics_2d_collision_pairs")
+		metric_keys.append("physics_2d_island_count")
+	if has_3d:
+		metric_keys.append("physics_3d_active_objects")
+		metric_keys.append("physics_3d_collision_pairs")
+		metric_keys.append("physics_3d_island_count")
+
+	var metrics_out := {}
+	if frame_count > 0:
+		for key in metric_keys:
+			var vals: Array[float] = []
+			for s in samples:
+				if s.has(key):
+					vals.append(float(s[key]))
+			if not vals.is_empty():
+				var out_key := "physics_ticks_per_frame" if key == "physics_ticks" else key
+				metrics_out[out_key] = _compute_metric_stats(vals)
+
+	# Aggregate custom monitors
+	var custom_series: Dictionary = {}
+	for s in samples:
+		if s.has("custom") and s["custom"] is Dictionary:
+			var cdict: Dictionary = s["custom"]
+			for ck in cdict.keys():
+				var ckey := str(ck)
+				if not custom_series.has(ckey):
+					var new_arr: Array[float] = []
+					custom_series[ckey] = new_arr
+				var arr: Array[float] = custom_series[ckey]
+				arr.append(float(cdict[ck]))
+
+	var custom_out := {}
+	for ckey in custom_series.keys():
+		var arr: Array[float] = custom_series[ckey]
+		custom_out[ckey] = _compute_metric_stats(arr)
+
+	# Worst frame spikes
+	var spike_count := 0
+	var ranked: Array[Dictionary] = []
+	for s in samples:
+		var ft := float(s.get("frame_time_ms", 0.0))
+		if ft >= spike_threshold_ms:
+			spike_count += 1
+		ranked.append(s)
+
+	ranked.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return float(a.get("frame_time_ms", 0.0)) > float(b.get("frame_time_ms", 0.0))
+	)
+
+	var worst_frames: Array = []
+	var top_n := mini(max_spikes, ranked.size())
+	for i in range(top_n):
+		var s := ranked[i]
+		var ft := float(s.get("frame_time_ms", 0.0))
+		var entry := {
+			"frame_index": int(s.get("frame_index", 0)),
+			"engine_frame": int(s.get("engine_frame", 0)),
+			"elapsed_ms": _round3(float(s.get("elapsed_ms", 0.0))),
+			"frame_time_ms": _round3(ft),
+			"process_time_ms": _round3(float(s.get("process_time_ms", 0.0))),
+			"physics_process_time_ms": _round3(float(s.get("physics_process_time_ms", 0.0))),
+			"physics_ticks": int(s.get("physics_ticks", 0)),
+			"draw_calls": int(s.get("draw_calls", 0)),
+			"primitives": int(s.get("primitives", 0)),
+			"objects": int(s.get("objects", 0)),
+			"orphan_nodes": int(s.get("orphan_nodes", 0)),
+			"is_spike": ft >= spike_threshold_ms,
+		}
+		if measure_gpu and s.has("render_cpu_ms"):
+			entry["render_cpu_ms"] = _round3(float(s.get("render_cpu_ms", 0.0)))
+			entry["render_gpu_ms"] = _round3(float(s.get("render_gpu_ms", 0.0)))
+		if scene_changed:
+			entry["scene_path"] = str(s.get("scene_path", ""))
+		worst_frames.append(entry)
+
+	var report := {
+		"action": action_label,
+		"started_on_boot": bool(meta.get("started_on_boot", false)),
+		"duration_ms": _round3(duration_ms),
+		"frames_sampled": frame_count,
+		"warmup_frames_skipped": int(meta.get("warmup_frames_skipped", 0)),
+		"physics_ticks_total": int(meta.get("physics_ticks_total", 0)),
+		"effective_fps": _round3(effective_fps),
+		"scene_path": str(meta.get("end_scene_path", "")),
+		"measure_gpu": measure_gpu,
+		"measure_gpu_active": _prof_measure_gpu_active,
+		"spike_threshold_ms": _round3(spike_threshold_ms),
+		"spike_count": spike_count,
+		"metrics": metrics_out,
+		"worst_frames": worst_frames,
+	}
+
+	if scene_changed:
+		report["start_scene_path"] = str(meta.get("start_scene_path", ""))
+		report["scene_changed"] = true
+	if bool(meta.get("hit_frame_cap", false)):
+		report["hit_frame_cap"] = true
+	if not custom_out.is_empty():
+		report["custom_monitors"] = custom_out
+	var missing_custom: Array = meta.get("missing_custom_monitors", [])
+	if not missing_custom.is_empty():
+		report["missing_custom_monitors"] = missing_custom
+
+	if include_samples:
+		var out_samples: Array = []
+		for s in samples:
+			var clean := {
+				"frame_index": int(s["frame_index"]),
+				"engine_frame": int(s["engine_frame"]),
+				"elapsed_ms": _round3(float(s["elapsed_ms"])),
+				"frame_time_ms": _round3(float(s["frame_time_ms"])),
+				"delta_ms": _round3(float(s["delta_ms"])),
+				"fps": _round3(float(s["fps"])),
+				"process_time_ms": _round3(float(s["process_time_ms"])),
+				"physics_process_time_ms": _round3(float(s["physics_process_time_ms"])),
+				"navigation_process_time_ms": _round3(float(s["navigation_process_time_ms"])),
+				"physics_ticks": int(s["physics_ticks"]),
+				"draw_calls": int(s["draw_calls"]),
+				"render_objects": int(s["render_objects"]),
+				"primitives": int(s["primitives"]),
+				"memory_static_bytes": int(s["memory_static_bytes"]),
+				"video_mem_bytes": int(s["video_mem_bytes"]),
+				"texture_mem_bytes": int(s["texture_mem_bytes"]),
+				"buffer_mem_bytes": int(s["buffer_mem_bytes"]),
+				"objects": int(s["objects"]),
+				"nodes": int(s["nodes"]),
+				"orphan_nodes": int(s["orphan_nodes"]),
+			}
+			if measure_gpu and s.has("render_cpu_ms"):
+				clean["render_cpu_ms"] = _round3(float(s["render_cpu_ms"]))
+				clean["render_gpu_ms"] = _round3(float(s["render_gpu_ms"]))
+			if has_2d:
+				clean["physics_2d_active_objects"] = int(s["physics_2d_active_objects"])
+				clean["physics_2d_collision_pairs"] = int(s["physics_2d_collision_pairs"])
+				clean["physics_2d_island_count"] = int(s["physics_2d_island_count"])
+			if has_3d:
+				clean["physics_3d_active_objects"] = int(s["physics_3d_active_objects"])
+				clean["physics_3d_collision_pairs"] = int(s["physics_3d_collision_pairs"])
+				clean["physics_3d_island_count"] = int(s["physics_3d_island_count"])
+			if scene_changed:
+				clean["scene_path"] = str(s["scene_path"])
+			if s.has("custom"):
+				clean["custom"] = s["custom"]
+			out_samples.append(clean)
+		report["samples"] = out_samples
+
+	return report
+
+
+func _build_profile_status() -> Dictionary:
+	var phase := "idle"
+	var elapsed_ms := 0.0
+	var frames_sampled := 0
+	var warmup_skipped := 0
+	if _prof_active:
+		phase = "warmup" if _prof_in_warmup else "recording"
+		var now_usec := Time.get_ticks_usec()
+		if _prof_in_warmup:
+			elapsed_ms = float(now_usec - _prof_warmup_start_usec) / 1000.0
+		else:
+			elapsed_ms = float(now_usec - _prof_start_usec) / 1000.0
+		frames_sampled = _prof_samples.size()
+		warmup_skipped = _prof_warmup_frames_skipped
+	elif _prof_has_completed_report:
+		phase = "completed"
+		elapsed_ms = float(_prof_completed_meta.get("duration_ms", 0.0))
+		frames_sampled = _prof_completed_samples.size()
+		warmup_skipped = int(_prof_completed_meta.get("warmup_frames_skipped", 0))
+
+	return {
+		"active": _prof_active,
+		"phase": phase,
+		"completed_report_ready": _prof_has_completed_report,
+		"started_on_boot": _prof_started_on_boot,
+		"measure_gpu": _prof_measure_gpu,
+		"measure_gpu_active": _prof_measure_gpu_active,
+		"elapsed_ms": _round3(elapsed_ms),
+		"frames_sampled": frames_sampled,
+		"warmup_frames_skipped": warmup_skipped,
+		"target_duration_ms": _prof_target_duration_ms,
+		"target_frames": _prof_target_frames,
+	}
+
+
+func _cmd_profile_performance(params: Dictionary) -> Dictionary:
+	var action := str(params.get("action", "capture")).strip_edges().to_lower()
+	match action:
+		"status":
+			return {"ok": true, "data": _build_profile_status()}
+		"start":
+			return _start_profiler(params, false, false)
+		"stop":
+			if not _prof_active and not _prof_has_completed_report:
+				return {
+					"ok": false,
+					"error": "No active or completed performance profiling capture to stop. Start one with action='start' or run an immediate action='capture'.",
+				}
+			if _prof_active:
+				_finish_profiler()
+
+			var meta := _prof_completed_meta
+			var samples: Array[Dictionary] = _prof_completed_samples
+			_prof_has_completed_report = false
+			_prof_completed_meta = {}
+			_prof_completed_samples = []
+
+			var inc_samples := bool(params.get("include_samples", bool(meta.get("include_samples", false))))
+			var spike_thr := float(params.get("spike_threshold_ms", float(meta.get("spike_threshold_ms", DEFAULT_SPIKE_THRESHOLD_MS))))
+			if spike_thr <= 0.0:
+				spike_thr = DEFAULT_SPIKE_THRESHOLD_MS
+			var max_sp := clampi(int(params.get("max_spikes", int(meta.get("max_spikes", 5)))), 1, 50)
+
+			var report := _build_profile_report(meta, samples, inc_samples, spike_thr, max_sp, "stop")
+			return {"ok": true, "data": report}
+		"capture":
+			var start_res := _start_profiler(params, true, false)
+			if not bool(start_res.get("ok", false)):
+				return start_res
+
+			await _profile_finished
+
+			if not _prof_has_completed_report:
+				_disable_gpu_measurement()
+				return {"ok": false, "error": "Performance profiling capture was aborted before completion"}
+
+			var meta := _prof_completed_meta
+			var samples: Array[Dictionary] = _prof_completed_samples
+			_prof_has_completed_report = false
+			_prof_completed_meta = {}
+			_prof_completed_samples = []
+
+			var inc_samples := bool(params.get("include_samples", bool(meta.get("include_samples", false))))
+			var spike_thr := float(meta.get("spike_threshold_ms", DEFAULT_SPIKE_THRESHOLD_MS))
+			var max_sp := int(meta.get("max_spikes", 5))
+
+			var report := _build_profile_report(meta, samples, inc_samples, spike_thr, max_sp, "capture")
+			return {"ok": true, "data": report}
+		_:
+			return {
+				"ok": false,
+				"error": "Unknown profile_performance action '%s'. Use 'capture', 'start', 'stop', or 'status'." % action,
+			}
